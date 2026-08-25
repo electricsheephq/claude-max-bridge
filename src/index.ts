@@ -73,6 +73,11 @@ const health = {
   lastErrorAt: null as string | null,
   lastOkAt: null as string | null,
   lastApiKeySource: null as string | null,
+  lastInitModel: null as string | null,
+  lastResolvedModel: null as string | null,
+  lastContextWindow: null as number | null,
+  lastContextWindows: {} as Record<string, number>,
+  lastModelRefusalFallback: false,
   lastRateLimit: null as unknown,
   overageSeen: false,
   requests: 0,
@@ -203,6 +208,11 @@ async function handleChatCompletions(req: http.IncomingMessage, res: http.Server
     });
     health.lastOkAt = new Date().toISOString();
     health.lastApiKeySource = r.apiKeySource;
+    health.lastInitModel = r.initModel;
+    health.lastResolvedModel = r.resolvedModel;
+    health.lastContextWindow = r.contextWindow;
+    health.lastContextWindows = r.contextWindows;
+    health.lastModelRefusalFallback = r.modelRefusalFallback;
     health.lastRateLimit = r.rateLimit;
     if (r.rateLimit?.isUsingOverage === true) health.overageSeen = true;
     json(res, 200, buildCompletion(cfg, body.model ?? model, r));
@@ -239,6 +249,11 @@ async function handleChatCompletions(req: http.IncomingMessage, res: http.Server
 
   health.lastOkAt = new Date().toISOString();
   health.lastApiKeySource = r.apiKeySource;
+  health.lastInitModel = r.initModel;
+  health.lastResolvedModel = r.resolvedModel;
+  health.lastContextWindow = r.contextWindow;
+  health.lastContextWindows = r.contextWindows;
+  health.lastModelRefusalFallback = r.modelRefusalFallback;
   health.lastRateLimit = r.rateLimit;
   if (r.rateLimit?.isUsingOverage === true) health.overageSeen = true;
 

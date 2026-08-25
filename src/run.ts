@@ -29,8 +29,16 @@ export interface RunResult {
   apiKeySource: string | null;
   exposedBuiltinTools: string[] | null;
   sessionId: string | null;
-  /** Model id echoed by claude in system/init — the ground truth for what answered. */
+  /** Model id echoed by system/init — the requested route, not always the answerer. */
+  initModel: string | null;
+  /** Latest non-synthetic assistant-message model — the model that answered. */
   resolvedModel: string | null;
+  /** Effective child context window reported by Claude Code, when available. */
+  contextWindow: number | null;
+  /** Context windows keyed by every model reported in result.modelUsage. */
+  contextWindows: Record<string, number>;
+  /** Claude Code emitted system/model_refusal_fallback during this run. */
+  modelRefusalFallback: boolean;
   /** From the stream-json rate_limit_event. The authoritative quota signal. */
   rateLimit: RateLimitInfo | null;
 }
@@ -59,6 +67,58 @@ export class BridgeRunError extends Error {
     this.status = status;
     this.hint = hint;
   }
+}
+
+/**
+ * Enforce the bridge's subscription-only contract at the response boundary.
+ * Logging unsafe evidence is not fail-closed: ordinary OpenAI clients ignore
+ * bridge diagnostics and accept HTTP 200 responses.
+ */
+export function subscriptionEvidenceError(r: RunResult): BridgeRunError | null {
+  if (r.apiKeySource !== 'none') {
+    return new BridgeRunError(
+      r.apiKeySource === null
+        ? 'claude omitted apiKeySource; refusing a response without subscription-auth proof'
+        : `claude reported apiKeySource=${r.apiKeySource}; refusing a possibly metered response`,
+      502,
+    );
+  }
+  if (!r.rateLimit) {
+    return new BridgeRunError(
+      'claude omitted rate_limit_event; refusing a response without included-quota proof',
+      502,
+    );
+  }
+  if (r.rateLimit.status !== 'allowed') {
+    return new BridgeRunError(
+      `subscription quota is not allowed (status=${r.rateLimit.status ?? 'missing'})`,
+      429,
+      'The client may select an explicitly configured fallback provider until the quota resets.',
+    );
+  }
+  if (r.rateLimit.isUsingOverage !== false) {
+    return new BridgeRunError(
+      r.rateLimit.isUsingOverage === true
+        ? 'claude reports isUsingOverage=true; refusing a metered response'
+        : 'claude omitted isUsingOverage=false; refusing a response without included-quota proof',
+      429,
+    );
+  }
+  return null;
+}
+
+/** Extract only non-sensitive model -> context-window telemetry. */
+export function contextWindowsFromEvent(evt: Record<string, any>): Record<string, number> {
+  const out: Record<string, number> = {};
+  const usage = evt.modelUsage;
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return out;
+  for (const [model, row] of Object.entries(usage)) {
+    const value = (row as Record<string, unknown>)?.contextWindow;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      out[model] = value;
+    }
+  }
+  return out;
 }
 
 export interface RunInput {
@@ -133,7 +193,11 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       apiKeySource: null,
       exposedBuiltinTools: null,
       sessionId: null,
+      initModel: null,
       resolvedModel: null,
+      contextWindow: null,
+      contextWindows: {},
+      modelRefusalFallback: false,
       rateLimit: null,
     };
 
@@ -154,6 +218,11 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
 
     const finish = (r: RunResult) => {
       if (settled) return;
+      const evidenceError = subscriptionEvidenceError(r);
+      if (evidenceError) {
+        fail(evidenceError);
+        return;
+      }
       settled = true;
       cleanup();
       try {
@@ -256,6 +325,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
             result.apiKeySource = evt.apiKeySource ?? null;
             result.exposedBuiltinTools = Array.isArray(evt.tools) ? evt.tools : null;
             result.sessionId = evt.session_id ?? null;
+            result.initModel = evt.model ?? null;
             result.resolvedModel = evt.model ?? null;
             // Loud, because this is the whole point of the bridge.
             if (result.apiKeySource && result.apiKeySource !== 'none') {
@@ -270,6 +340,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
               log.warn('native tools are exposed beyond toolLoop.builtinTools', { leaked });
             }
           }
+          if (evt.subtype === 'model_refusal_fallback') {
+            result.modelRefusalFallback = true;
+            log.warn('claude emitted model_refusal_fallback');
+          }
           return;
         }
 
@@ -281,6 +355,17 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
             log.warn('synthetic API-error message from claude — not treating it as a reply', {
               error: evt.error,
             });
+            return;
+          }
+          if (typeof evt.message?.model === 'string' && evt.message.model) {
+            result.resolvedModel = evt.message.model;
+          }
+          // Do not emit text or tool calls until both subscription-auth and
+          // included-quota evidence have arrived. This keeps streaming as
+          // fail-closed as the non-streaming response boundary.
+          const earlyEvidenceError = subscriptionEvidenceError(result);
+          if (earlyEvidenceError) {
+            fail(earlyEvidenceError);
             return;
           }
           // Capture usage here too: when we stop at tool_use we never reach the
@@ -389,6 +474,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
           result.usage.promptTokens =
             (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
           result.usage.completionTokens = u.output_tokens ?? 0;
+          result.contextWindows = contextWindowsFromEvent(evt);
+          if (result.resolvedModel && result.contextWindows[result.resolvedModel]) {
+            result.contextWindow = result.contextWindows[result.resolvedModel];
+          }
           if (typeof evt.result === 'string' && !result.text) result.text = evt.result;
 
           if (cfg.systemPrompt.detectOverage) {
