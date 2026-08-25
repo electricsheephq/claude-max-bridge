@@ -10,6 +10,9 @@ import { buildArgs } from './args.js';
 import { readToken, buildChildEnv, looksLikeAuthFailure, AuthError, RENEW_HINT } from './auth.js';
 import { toClientToolName, type ExposedTool } from './toolmap.js';
 import { log } from './logger.js';
+import { BridgeRunError } from './errors.js';
+
+export { BridgeRunError } from './errors.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DUMMY_MCP = join(HERE, 'mcp-dummy.js');
@@ -58,15 +61,87 @@ export interface RateLimitInfo {
   isUsingOverage?: boolean;
 }
 
-export class BridgeRunError extends Error {
-  readonly status: number;
-  readonly hint?: string;
-  constructor(message: string, status: number, hint?: string) {
-    super(message);
-    this.name = 'BridgeRunError';
-    this.status = status;
-    this.hint = hint;
+export type CancellationState = 'running' | 'aborting' | 'settled';
+
+/** Idempotent lifecycle state used by abort, timeout, close, and success paths. */
+export class RunCancellation {
+  private current: CancellationState = 'running';
+
+  get state(): CancellationState {
+    return this.current;
   }
+
+  requestAbort(): boolean {
+    if (this.current !== 'running') return false;
+    this.current = 'aborting';
+    return true;
+  }
+
+  settle(): boolean {
+    if (this.current === 'settled') return false;
+    this.current = 'settled';
+    return true;
+  }
+}
+
+export interface ProcessKillDeps {
+  platform?: NodeJS.Platform;
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  graceMs?: number;
+}
+
+/** A detached POSIX child owns a process group whose id is its pid. */
+export function terminationTarget(pid: number, platform: NodeJS.Platform = process.platform): number {
+  return platform === 'win32' ? pid : -Math.abs(pid);
+}
+
+/** TERM the whole group, then KILL it after a bounded grace period if needed. */
+export async function terminateProcessTree(pid: number, deps: ProcessKillDeps = {}): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const target = terminationTarget(pid, deps.platform ?? process.platform);
+  const kill = deps.kill ?? ((targetPid, signal) => process.kill(targetPid, signal));
+  try {
+    kill(target, 'SIGTERM');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return;
+  }
+
+  await new Promise<void>((resolve) => setTimeout(resolve, deps.graceMs ?? 250));
+  try {
+    kill(target, 'SIGKILL');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
+      log.debug('process-group kill failed after TERM grace period', {
+        pid,
+        error: (e as Error).message,
+      });
+    }
+  }
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new BridgeRunError('request cancelled', 499);
+}
+
+export function terminalResultError(evt: Record<string, any>): Error | null {
+  const finalText = typeof evt.result === 'string' ? evt.result : '';
+  const apiStatus = typeof evt.api_error_status === 'number' ? evt.api_error_status : null;
+  if (evt.is_error !== true && apiStatus === null) return null;
+
+  const detail = finalText.trim().slice(0, 300) || String(evt.terminal_reason ?? 'unknown');
+  if (apiStatus === 401 || apiStatus === 403 || looksLikeAuthFailure(finalText)) {
+    return new AuthError(`claude could not authenticate (HTTP ${apiStatus ?? 'unknown'}): ${detail}`, RENEW_HINT);
+  }
+  if (apiStatus === 429) {
+    return new BridgeRunError(
+      `subscription quota exhausted or rate limited (HTTP 429): ${detail}`,
+      429,
+      'The client should fail over to its fallback provider until the quota window resets.',
+    );
+  }
+  return new BridgeRunError(`claude reported an error: ${detail}`, 502);
 }
 
 /**
@@ -129,9 +204,11 @@ export interface RunInput {
   reverseToolMap: Record<string, string>;
   effort?: string;
   onTextDelta?: (delta: string) => void;
+  signal?: AbortSignal;
 }
 
 export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<RunResult> {
+  if (input.signal?.aborted) throw abortError(input.signal);
   const token = readToken(cfg); // throws AuthError; re-read every spawn
   mkdirSync(cfg.workspace.cwd, { recursive: true });
 
@@ -183,6 +260,9 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       cwd: cfg.workspace.cwd,
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+      // On POSIX this makes the Claude process the leader of its own group so
+      // the group signal below also reaches the generated dummy-MCP child.
+      detached: process.platform !== 'win32',
     });
 
     const result: RunResult = {
@@ -201,14 +281,28 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       rateLimit: null,
     };
 
-    let settled = false;
+    const lifecycle = new RunCancellation();
+    const isSettled = () => lifecycle.state === 'settled';
     let stdoutBuf = '';
     let stderrBuf = '';
     let rawBytes = 0;
     let lines = 0;
 
+    let timer: NodeJS.Timeout | undefined;
+    let cleaned = false;
+    let terminationStarted = false;
+    let childClosed = false;
+    let hooksReleased = false;
+    const releaseHooks = () => {
+      if (hooksReleased) return;
+      hooksReleased = true;
+      if (timer) clearTimeout(timer);
+      input.signal?.removeEventListener('abort', onAbort);
+    };
     const cleanup = () => {
-      clearTimeout(timer);
+      releaseHooks();
+      if (cleaned) return;
+      cleaned = true;
       try {
         rmSync(tempDir, { recursive: true, force: true });
       } catch {
@@ -216,20 +310,38 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       }
     };
 
+    const stopChildTree = () => {
+      if (terminationStarted) return;
+      terminationStarted = true;
+      if (childClosed) return;
+      if (typeof child.pid === 'number') {
+        void terminateProcessTree(child.pid).catch((e: Error) => {
+          log.warn('failed to terminate claude process group', { error: e.message });
+        });
+        return;
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    };
+
     const finish = (r: RunResult) => {
-      if (settled) return;
+      if (isSettled()) return;
       const evidenceError = subscriptionEvidenceError(r);
       if (evidenceError) {
         fail(evidenceError);
         return;
       }
-      settled = true;
-      cleanup();
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
+      lifecycle.settle();
+      releaseHooks();
+      stopChildTree();
+      // Streaming is deliberately validation-buffered. Claude may emit text and
+      // then terminate with a structured auth/quota/provider error. Forwarding
+      // deltas before the terminal result would make that error impossible to
+      // retract, so release validated text only at the response boundary.
+      if (r.kind === 'text' && r.text) input.onTextDelta?.(r.text);
       log.info('run finished', {
         kind: r.kind,
         toolCalls: r.toolCalls.length,
@@ -240,20 +352,25 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
     };
 
     const fail = (e: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
+      if (!lifecycle.settle()) return;
+      releaseHooks();
+      stopChildTree();
       rejectPromise(e);
     };
 
-    const timer = setTimeout(() => {
+    const onAbort = () => {
+      if (!lifecycle.requestAbort()) return;
+      fail(abortError(input.signal!));
+    };
+
+    timer = setTimeout(() => {
       fail(new BridgeRunError(`claude did not finish within ${cfg.limits.requestTimeoutMs} ms`, 504));
     }, cfg.limits.requestTimeoutMs);
+
+    if (input.signal) {
+      input.signal.addEventListener('abort', onAbort, { once: true });
+      if (input.signal.aborted) onAbort();
+    }
 
     child.on('error', (err) => {
       fail(new BridgeRunError(`failed to spawn ${cfg.claude.path}: ${err.message}`, 502));
@@ -287,7 +404,9 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
     });
 
     child.on('close', (code) => {
-      if (settled) return;
+      childClosed = true;
+      cleanup();
+      if (isSettled()) return;
       const combined = `${stderrBuf}\n${stdoutBuf}`;
       if (looksLikeAuthFailure(combined)) {
         fail(
@@ -310,7 +429,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       // Without this, the dummy MCP server's placeholder response comes back,
       // the model summarises it, and that text leaks into the already-resolved
       // result — and, when streaming, gets written after res.end().
-      if (settled) return;
+      if (isSettled()) return;
 
       let evt: Record<string, any>;
       try {
@@ -384,13 +503,18 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
           for (const block of content) {
             if (block?.type === 'text' && typeof block.text === 'string') {
               result.text += block.text;
-              input.onTextDelta?.(block.text);
             } else if (block?.type === 'tool_use') {
-              const clientName = toClientToolName(
-                String(block.name ?? ''),
-                cfg.toolLoop.mcpServerName,
-                input.reverseToolMap,
-              );
+              let clientName: string | null;
+              try {
+                clientName = toClientToolName(
+                  String(block.name ?? ''),
+                  cfg.toolLoop.mcpServerName,
+                  input.reverseToolMap,
+                );
+              } catch (e) {
+                fail(e as Error);
+                return;
+              }
               if (clientName) {
                 calls.push({
                   id: String(block.id ?? `call_${calls.length}`),
@@ -446,27 +570,9 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
           // structured: is_error, api_error_status, terminal_reason. Without
           // this the client would treat "Failed to authenticate. API Error:
           // 401 ..." as a valid reply from the model and never fail over.
-          const finalText = typeof evt.result === 'string' ? evt.result : '';
-          const apiStatus = typeof evt.api_error_status === 'number' ? evt.api_error_status : null;
-          const hadRealOutput = Boolean(result.text) || result.toolCalls.length > 0;
-
-          if (!hadRealOutput && (evt.is_error === true || apiStatus !== null)) {
-            const detail = finalText.trim().slice(0, 300) || evt.terminal_reason || 'unknown';
-            if (apiStatus === 401 || apiStatus === 403 || looksLikeAuthFailure(finalText)) {
-              fail(new AuthError(`claude could not authenticate (HTTP ${apiStatus}): ${detail}`, RENEW_HINT));
-              return;
-            }
-            if (apiStatus === 429) {
-              fail(
-                new BridgeRunError(
-                  `subscription quota exhausted or rate limited (HTTP 429): ${detail}`,
-                  429,
-                  'The client should fail over to its fallback provider until the quota window resets.',
-                ),
-              );
-              return;
-            }
-            fail(new BridgeRunError(`claude reported an error: ${detail}`, 502));
+          const terminalError = terminalResultError(evt);
+          if (terminalError) {
+            fail(terminalError);
             return;
           }
 
@@ -500,8 +606,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       }
     }
 
-    child.stdin.write(input.prompt);
-    child.stdin.end();
+    if (!isSettled()) {
+      child.stdin.write(input.prompt);
+      child.stdin.end();
+    }
   });
 }
 

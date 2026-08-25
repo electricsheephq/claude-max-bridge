@@ -3,9 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   contextWindowsFromEvent,
+  RunCancellation,
   subscriptionEvidenceError,
+  terminalResultError,
+  terminateProcessTree,
+  terminationTarget,
   type RunResult,
 } from './run.js';
+import { BridgeRunError } from './errors.js';
 
 function result(): RunResult {
   return {
@@ -57,4 +62,73 @@ test('context window extraction supports observed result shape', () => {
     { 'claude-opus-4-8': 1_000_000, 'claude-haiku-4-5': 200_000 },
   );
   assert.deepEqual(contextWindowsFromEvent({}), {});
+});
+
+test('structured terminal auth and quota errors win over partial text', () => {
+  const auth = terminalResultError({
+    type: 'result',
+    result: 'A partial answer was observed first.',
+    is_error: true,
+    api_error_status: 401,
+    terminal_reason: 'authentication_failed',
+  });
+  assert.ok(auth);
+  assert.equal(auth?.name, 'AuthError');
+
+  const quota = terminalResultError({
+    type: 'result',
+    result: 'Partial answer before quota failure.',
+    is_error: true,
+    api_error_status: 429,
+  });
+  assert.ok(quota instanceof BridgeRunError);
+  assert.equal((quota as BridgeRunError).status, 429);
+});
+
+test('is_error without an HTTP status still fails after partial output', () => {
+  const error = terminalResultError({
+    type: 'result',
+    result: 'partial',
+    is_error: true,
+    terminal_reason: 'provider_failed',
+  });
+  assert.ok(error instanceof BridgeRunError);
+  assert.equal((error as BridgeRunError).status, 502);
+});
+
+test('api_error_status alone is terminal even when partial text exists', () => {
+  const error = terminalResultError({
+    type: 'result',
+    result: 'partial',
+    api_error_status: 500,
+  });
+  assert.ok(error instanceof BridgeRunError);
+  assert.equal((error as BridgeRunError).status, 502);
+});
+
+test('process termination targets the detached POSIX group and Windows child', () => {
+  assert.equal(terminationTarget(321, 'darwin'), -321);
+  assert.equal(terminationTarget(321, 'linux'), -321);
+  assert.equal(terminationTarget(321, 'win32'), 321);
+});
+
+test('process termination sends TERM then bounded KILL through the injectable seam', async () => {
+  const signals: Array<[number, NodeJS.Signals]> = [];
+  await terminateProcessTree(321, {
+    platform: 'darwin',
+    graceMs: 0,
+    kill: (pid, signal) => signals.push([pid, signal]),
+  });
+  assert.deepEqual(signals, [[-321, 'SIGTERM'], [-321, 'SIGKILL']]);
+});
+
+test('run cancellation transitions are idempotent', () => {
+  const cancellation = new RunCancellation();
+  assert.equal(cancellation.state, 'running');
+  assert.equal(cancellation.requestAbort(), true);
+  assert.equal(cancellation.state, 'aborting');
+  assert.equal(cancellation.requestAbort(), false);
+  assert.equal(cancellation.settle(), true);
+  assert.equal(cancellation.state, 'settled');
+  assert.equal(cancellation.settle(), false);
 });

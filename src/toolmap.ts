@@ -8,6 +8,8 @@
  * in, comes back out unchanged.
  */
 
+import { ToolMappingError } from './errors.js';
+
 export interface OpenAiTool {
   type?: string;
   function?: {
@@ -80,9 +82,14 @@ export function toClientToolName(
   reverse: Record<string, string>,
 ): string | null {
   const prefix = `mcp__${mcpServerName}__`;
-  if (!claudeToolName.startsWith(prefix)) return null;
+  if (!claudeToolName.startsWith(prefix)) {
+    if (claudeToolName.startsWith('mcp__')) throw new ToolMappingError(claudeToolName);
+    return null;
+  }
   const stripped = claudeToolName.slice(prefix.length);
   // Belt and braces: exact key first, then the '-'->'_' normalised key, in case
   // a future Claude Code version round-trips the name differently again.
-  return reverse[stripped] ?? reverse[stripped.replace(/-/g, '_')] ?? stripped;
+  const mapped = reverse[stripped] ?? reverse[stripped.replace(/-/g, '_')];
+  if (mapped === undefined) throw new ToolMappingError(claudeToolName);
+  return mapped;
 }

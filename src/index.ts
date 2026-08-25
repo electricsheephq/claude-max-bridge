@@ -7,6 +7,7 @@ import { verifyAuthAtStartup, AuthError } from './auth.js';
 import { buildToolMapping } from './toolmap.js';
 import { buildDiscoveryHint } from './hint.js';
 import { runClaude, BridgeRunError, type RunResult } from './run.js';
+import { ConcurrencyGate } from './concurrency.js';
 import {
   flattenMessages,
   buildCompletion,
@@ -83,7 +84,12 @@ const health = {
   requests: 0,
   authFailures: 0,
   authRejections: 0,
+  concurrencyRejections: 0,
 };
+
+const requestGate = new ConcurrencyGate(cfg.limits.maxConcurrentRequests);
+const activeRunControllers = new Set<AbortController>();
+let shuttingDown = false;
 
 /**
  * Constant-time comparison of the presented bearer token against the configured
@@ -127,9 +133,18 @@ function checkAuth(req: http.IncomingMessage): string | null {
   return null;
 }
 
-function json(res: http.ServerResponse, status: number, body: unknown): void {
+function json(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  headers: http.OutgoingHttpHeaders = {},
+): void {
   const buf = Buffer.from(JSON.stringify(body));
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': buf.length });
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': buf.length,
+    ...headers,
+  });
   res.end(buf);
 }
 
@@ -137,21 +152,49 @@ function errorBody(message: string, type: string, hint?: string) {
   return { error: { message: hint ? `${message} — ${hint}` : message, type, code: type } };
 }
 
-function readBody(req: http.IncomingMessage, max: number): Promise<string> {
+function readBody(req: http.IncomingMessage, max: number, signal?: AbortSignal): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
     let size = 0;
     const chunks: Buffer[] = [];
+    let done = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+      req.removeListener('error', onError);
+      req.removeListener('end', onEnd);
+    };
+    const resolve = (value: string) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolvePromise(value);
+    };
+    const reject = (error: Error) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      rejectPromise(error);
+    };
+    const onAbort = () => {
+      const reason = signal?.reason;
+      reject(reason instanceof Error ? reason : new BridgeRunError('request cancelled', 499));
+    };
+    const onError = (error: Error) => reject(error);
+    const onEnd = () => resolve(Buffer.concat(chunks).toString('utf-8'));
+
     req.on('data', (c: Buffer) => {
+      if (done) return;
       size += c.length;
       if (size > max) {
-        rejectPromise(new BridgeRunError('request body too large', 413));
+        reject(new BridgeRunError('request body too large', 413));
         req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolvePromise(Buffer.concat(chunks).toString('utf-8')));
-    req.on('error', rejectPromise);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -167,8 +210,12 @@ function resolveModel(name: string | undefined): string {
   return mapped;
 }
 
-async function handleChatCompletions(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const raw = await readBody(req, cfg.limits.maxRequestBodyBytes);
+async function handleChatCompletions(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  signal: AbortSignal,
+): Promise<void> {
+  const raw = await readBody(req, cfg.limits.maxRequestBodyBytes, signal);
   let body: ChatCompletionRequest;
   try {
     body = JSON.parse(raw);
@@ -205,6 +252,7 @@ async function handleChatCompletions(req: http.IncomingMessage, res: http.Server
       tools: exposed,
       reverseToolMap: reverse,
       effort: body.reasoning_effort,
+      signal,
     });
     health.lastOkAt = new Date().toISOString();
     health.lastApiKeySource = r.apiKeySource;
@@ -235,10 +283,15 @@ async function handleChatCompletions(req: http.IncomingMessage, res: http.Server
       tools: exposed,
       reverseToolMap: reverse,
       effort: body.reasoning_effort,
+      signal,
       onTextDelta: (d) => res.write(sseChunk(body.model ?? model, id, { content: d }, null)),
     });
   } catch (e) {
     // Stream already open: surface the error inside the stream, then close.
+    if (signal.aborted) {
+      res.end();
+      return;
+    }
     const msg = e instanceof AuthError ? `${e.message} — ${e.hint}` : (e as Error).message;
     res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'bridge_error' } })}\n\n`);
     res.write('data: [DONE]\n\n');
@@ -287,6 +340,9 @@ const server = http.createServer((req, res) => {
       tokenFileConfigured: Boolean(cfg.auth.tokenFile),
       authRequired: cfg.server.authToken !== false,
       ...health,
+      maxConcurrentRequests: requestGate.limit,
+      activeRequests: requestGate.active,
+      concurrencyRejections: requestGate.rejected,
     });
     return;
   }
@@ -316,30 +372,75 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && url === '/v1/chat/completions') {
-    handleChatCompletions(req, res).catch((e: Error) => {
-      recordError(e);
-      if (res.headersSent) {
-        try {
-          res.end();
-        } catch {
-          /* ignore */
+    if (shuttingDown) {
+      json(res, 503, errorBody('bridge is shutting down', 'bridge_error'));
+      return;
+    }
+    const ticket = requestGate.tryAcquire();
+    if (!ticket) {
+      health.concurrencyRejections = requestGate.rejected;
+      json(
+        res,
+        429,
+        errorBody('bridge concurrency limit reached; retry shortly', 'rate_limit_error'),
+        { 'retry-after': '1' },
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    activeRunControllers.add(controller);
+    let requestDone = false;
+    const abortDisconnected = () => {
+      if (!requestDone && !controller.signal.aborted) {
+        controller.abort(new BridgeRunError('client disconnected', 499));
+      }
+    };
+    req.once('aborted', abortDisconnected);
+    res.once('close', abortDisconnected);
+
+    handleChatCompletions(req, res, controller.signal)
+      .catch((e: Error) => {
+        recordError(e);
+        if (controller.signal.aborted) {
+          if (!res.writableEnded) {
+            try {
+              res.end();
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
         }
-        return;
-      }
-      if (e instanceof AuthError) {
-        log.error(`auth failure: ${e.message}`);
-        log.error(e.hint);
-        json(res, 502, errorBody(e.message, 'authentication_error', e.hint));
-        return;
-      }
-      if (e instanceof BridgeRunError) {
-        log.error(`run failure (${e.status}): ${e.message}`);
-        json(res, e.status, errorBody(e.message, 'bridge_error', e.hint));
-        return;
-      }
-      log.error(`unexpected failure: ${e.message}`);
-      json(res, 500, errorBody(e.message, 'internal_error'));
-    });
+        if (res.headersSent) {
+          try {
+            res.end();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (e instanceof AuthError) {
+          log.error(`auth failure: ${e.message}`);
+          log.error(e.hint);
+          json(res, 502, errorBody(e.message, 'authentication_error', e.hint));
+          return;
+        }
+        if (e instanceof BridgeRunError) {
+          log.error(`run failure (${e.status}): ${e.message}`);
+          json(res, e.status, errorBody(e.message, 'bridge_error', e.hint));
+          return;
+        }
+        log.error(`unexpected failure: ${e.message}`);
+        json(res, 500, errorBody(e.message, 'internal_error'));
+      })
+      .finally(() => {
+        requestDone = true;
+        req.removeListener('aborted', abortDisconnected);
+        res.removeListener('close', abortDisconnected);
+        activeRunControllers.delete(controller);
+        ticket.release();
+      });
     return;
   }
 
@@ -364,7 +465,12 @@ server.listen(cfg.server.port, cfg.server.host, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log.info(`${sig} — shutting down`);
+    for (const controller of activeRunControllers) {
+      controller.abort(new BridgeRunError('bridge shutting down', 503));
+    }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   });
