@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
 import JSON5 from 'json5';
+import { normalizeMaxConcurrentRequests } from './concurrency.js';
 
 export interface BridgeConfig {
   server: { host: string; port: number; authToken: string | false };
@@ -24,8 +25,6 @@ export interface BridgeConfig {
   systemPrompt: {
     mode: 'append' | 'replace';
     warnOverChars: number;
-    detectOverage: boolean;
-    overagePatterns: string[];
   };
   workspace: { cwd: string };
   session: { mode: 'stateless' };
@@ -35,6 +34,7 @@ export interface BridgeConfig {
     maxTurnRawBytes: number;
     maxTurnLines: number;
     maxRequestBodyBytes: number;
+    maxConcurrentRequests: number;
   };
   logging: { level: 'debug' | 'info' | 'warn' | 'error' };
 }
@@ -111,6 +111,15 @@ export function loadConfig(path: string): BridgeConfig {
   need(cfg.toolLoop?.mcpServerName, 'toolLoop.mcpServerName missing');
   need(cfg.workspace?.cwd, 'workspace.cwd missing');
   need(cfg.models && Object.keys(cfg.models).length > 0, 'models must map at least one name');
+
+  try {
+    cfg.limits = {
+      ...cfg.limits,
+      maxConcurrentRequests: normalizeMaxConcurrentRequests(cfg.limits?.maxConcurrentRequests),
+    };
+  } catch (e) {
+    throw new Error(`config error in ${abs}: ${(e as Error).message}`);
+  }
 
   if (cfg.toolLoop.owner !== 'client') {
     throw new Error(

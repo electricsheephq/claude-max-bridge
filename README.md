@@ -377,8 +377,10 @@ app-specific instructions flips calls into the overage lane. That bisection was
 done against *spoofed direct calls* to `/v1/messages`, not against the real
 binary. Measured here with a ~16 kB system prompt via `--append-system-prompt`:
 `status: allowed`, `isUsingOverage: false`, no 429. Hence
-`systemPrompt.warnOverChars` is a **warning, not a cap**. Measure it yourself and
-leave `detectOverage` on.
+`systemPrompt.warnOverChars` is a **warning, not a cap**. Measure it yourself.
+Billing-lane health is driven only by Claude's structured
+`rate_limit_event.rate_limit_info.isUsingOverage` field, never by matching text
+in an answer or stderr.
 
 ### 7. Context leakage: give it an empty working directory
 
@@ -456,6 +458,10 @@ path, which would disclose your local username.
 
 ## Not implemented
 
+- **Windows descendant cleanup** remains a documented P2. POSIX deployments use a
+  detached process group and bounded TERM/KILL cleanup; Windows currently bounds
+  cancellation to the Claude child itself. The supported deployment target is
+  macOS, with Linux treated as unverified.
 - **`toolLoop.owner: "claude"`** — a harness mode where Claude runs real MCP
   servers and owns the loop itself. More efficient (one session, native caching)
   but your client's guardrails, memory and compaction do not participate.
@@ -464,11 +470,11 @@ path, which would disclose your local username.
   between tool rounds, but introduces the risk of the client's history and
   Claude's diverging. Measure the token cost before building it.
 - **Prompt-injection hardening.** The transcript flattener in `src/openai.ts`
-  builds the prompt with plain `User:` / `Assistant:` / `<tool_result>` framing
-  and does not escape content. A tool result — i.e. data your client fetched from
-  somewhere, possibly attacker-controlled — that contains `</tool_result>` or a
-  forged turn marker can inject turn boundaries. Treat tool output as untrusted
-  and sanitise it on the client side.
+  sends the complete conversation as JSON Lines inside
+  `<openai_transcript_jsonl>` framing. Each message is serialized with
+  `safeJson`, which escapes `<`, `>` and `&`; role fields remain structured data,
+  and the instruction says to continue from the final transcript message (which
+  may be a tool result). Treat tool output as untrusted data regardless.
 - **Images.** `image_url` blocks are replaced with a placeholder.
 - **`/v1/messages`** (Anthropic format). OpenAI Chat Completions only.
 
