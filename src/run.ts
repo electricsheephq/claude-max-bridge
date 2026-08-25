@@ -86,8 +86,14 @@ export class RunCancellation {
 
 export interface ProcessKillDeps {
   platform?: NodeJS.Platform;
-  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  /** Supports signal 0 for a group-existence probe. */
+  kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  /** Bounded TERM grace period before the KILL attempt. */
   graceMs?: number;
+  /** Bounded wait after KILL; teardown never waits indefinitely. */
+  killWaitMs?: number;
+  /** Poll interval for group-existence probes. */
+  pollMs?: number;
 }
 
 /** A detached POSIX child owns a process group whose id is its pid. */
@@ -95,28 +101,81 @@ export function terminationTarget(pid: number, platform: NodeJS.Platform = proce
   return platform === 'win32' ? pid : -Math.abs(pid);
 }
 
-/** TERM the whole group, then KILL it after a bounded grace period if needed. */
+function groupExists(target: number, kill: (pid: number, signal: NodeJS.Signals | 0) => void): boolean {
+  try {
+    kill(target, 0);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // EPERM means the group exists but is not signalable by this process. It is
+    // still unsafe to treat that as gone and risk a later PID/group reuse.
+    if (code === 'EPERM') return true;
+    if (code === 'ESRCH') return false;
+    log.debug('process-group existence probe failed', { target, error: (e as Error).message });
+    return false;
+  }
+}
+
+async function waitForGroupGone(
+  target: number,
+  kill: (pid: number, signal: NodeJS.Signals | 0) => void,
+  timeoutMs: number,
+  pollMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  do {
+    if (!groupExists(target, kill)) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+  } while (Date.now() <= deadline);
+  return !groupExists(target, kill);
+}
+
+/**
+ * TERM the whole detached group, then KILL it only if the same group still
+ * exists after a bounded grace period. The existence probes are deliberate:
+ * once a leader/group disappears, blindly sending delayed KILL can target a
+ * different process group after PID reuse. The post-KILL wait is bounded too,
+ * so callers can safely use this in request and service shutdown paths.
+ */
 export async function terminateProcessTree(pid: number, deps: ProcessKillDeps = {}): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) return;
   const target = terminationTarget(pid, deps.platform ?? process.platform);
   const kill = deps.kill ?? ((targetPid, signal) => process.kill(targetPid, signal));
+  const graceMs = deps.graceMs ?? 250;
+  const killWaitMs = deps.killWaitMs ?? 250;
+  const pollMs = Math.max(1, deps.pollMs ?? 10);
+
+  // A child can close before a descendant does. Probe the group, not just the
+  // leader, so leader-close never skips descendant cleanup.
+  if (!groupExists(target, kill)) return;
+
   try {
     kill(target, 'SIGTERM');
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ESRCH') return;
+    log.debug('process-group TERM failed', { pid, error: (e as Error).message });
   }
 
-  await new Promise<void>((resolve) => setTimeout(resolve, deps.graceMs ?? 250));
-  try {
-    kill(target, 'SIGKILL');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
-      log.debug('process-group kill failed after TERM grace period', {
-        pid,
-        error: (e as Error).message,
-      });
+  if (await waitForGroupGone(target, kill, graceMs, pollMs)) return;
+
+  // Re-probe immediately before KILL. This is the PID-reuse guard and avoids a
+  // blind delayed KILL after the original group has already gone away.
+  if (groupExists(target, kill)) {
+    try {
+      kill(target, 'SIGKILL');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
+        log.debug('process-group KILL failed after TERM grace period', {
+          pid,
+          error: (e as Error).message,
+        });
+      }
     }
   }
+
+  await waitForGroupGone(target, kill, killWaitMs, pollMs);
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -164,7 +223,7 @@ export function subscriptionEvidenceError(r: RunResult): BridgeRunError | null {
       502,
     );
   }
-  if (r.rateLimit.status !== 'allowed') {
+  if (r.rateLimit.status !== 'allowed' && r.rateLimit.status !== 'allowed_warning') {
     return new BridgeRunError(
       `subscription quota is not allowed (status=${r.rateLimit.status ?? 'missing'})`,
       429,
@@ -203,7 +262,6 @@ export interface RunInput {
   tools: ExposedTool[];
   reverseToolMap: Record<string, string>;
   effort?: string;
-  onTextDelta?: (delta: string) => void;
   signal?: AbortSignal;
 }
 
@@ -290,9 +348,16 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
 
     let timer: NodeJS.Timeout | undefined;
     let cleaned = false;
-    let terminationStarted = false;
-    let childClosed = false;
     let hooksReleased = false;
+    let finalizationStarted = false;
+    let terminalResultSeen = false;
+    let naturalExitError: Error | null = null;
+    let resolveChildClose!: () => void;
+    const childClosePromise = new Promise<void>((resolve) => {
+      resolveChildClose = resolve;
+    });
+    let teardownPromise: Promise<void> | null = null;
+
     const releaseHooks = () => {
       if (hooksReleased) return;
       hooksReleased = true;
@@ -310,52 +375,90 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       }
     };
 
-    const stopChildTree = () => {
-      if (terminationStarted) return;
-      terminationStarted = true;
-      if (childClosed) return;
+    const stopChildTree = (): Promise<void> => {
+      if (teardownPromise) return teardownPromise;
       if (typeof child.pid === 'number') {
-        void terminateProcessTree(child.pid).catch((e: Error) => {
+        // Do not skip this just because the leader has already closed: a
+        // descendant can keep the detached process group resident.
+        teardownPromise = terminateProcessTree(child.pid).catch((e: Error) => {
           log.warn('failed to terminate claude process group', { error: e.message });
         });
-        return;
+      } else {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        // A spawn error may leave no pid. Keep the promise bounded while giving
+        // Node a chance to deliver the child close event before cleanup.
+        teardownPromise = Promise.race([
+          childClosePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 250)),
+        ]);
       }
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
+      return teardownPromise;
     };
 
-    const finish = (r: RunResult) => {
+    const finalize = (r: RunResult | null, e: Error | null, waitForNaturalExit = false) => {
+      if (finalizationStarted) return;
+      finalizationStarted = true;
+      lifecycle.settle();
+      releaseHooks();
+      void (async () => {
+        // A terminal result normally precedes the leader's natural exit by only
+        // a turn of the event loop. Observe that exit briefly before sending
+        // TERM, so a genuine nonzero code cannot be converted into our signal.
+        if (r && waitForNaturalExit) {
+          await Promise.race([
+            childClosePromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 100)),
+          ]);
+        }
+        await stopChildTree();
+        // The group probe is authoritative for descendant residency. Give the
+        // leader's close event a short bounded opportunity to publish its exit
+        // code so a natural nonzero exit cannot be mistaken for success.
+        await Promise.race([
+          childClosePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 100)),
+        ]);
+        cleanup();
+
+        const finalError = e ?? naturalExitError;
+        if (finalError) {
+          rejectPromise(finalError);
+          return;
+        }
+        if (!r) {
+          rejectPromise(new BridgeRunError('claude ended without a result', 502));
+          return;
+        }
+        log.info('run finished', {
+          kind: r.kind,
+          toolCalls: r.toolCalls.length,
+          apiKeySource: r.apiKeySource,
+          ms: Date.now() - started,
+        });
+        resolvePromise(r);
+      })().catch((error: Error) => {
+        cleanup();
+        rejectPromise(error);
+      });
+    };
+
+    const finish = (r: RunResult, waitForNaturalExit = false) => {
       if (isSettled()) return;
       const evidenceError = subscriptionEvidenceError(r);
       if (evidenceError) {
         fail(evidenceError);
         return;
       }
-      lifecycle.settle();
-      releaseHooks();
-      stopChildTree();
-      // Streaming is deliberately validation-buffered. Claude may emit text and
-      // then terminate with a structured auth/quota/provider error. Forwarding
-      // deltas before the terminal result would make that error impossible to
-      // retract, so release validated text only at the response boundary.
-      if (r.kind === 'text' && r.text) input.onTextDelta?.(r.text);
-      log.info('run finished', {
-        kind: r.kind,
-        toolCalls: r.toolCalls.length,
-        apiKeySource: r.apiKeySource,
-        ms: Date.now() - started,
-      });
-      resolvePromise(r);
+      finalize(r, null, waitForNaturalExit);
     };
 
     const fail = (e: Error) => {
-      if (!lifecycle.settle()) return;
-      releaseHooks();
-      stopChildTree();
-      rejectPromise(e);
+      if (finalizationStarted) return;
+      finalize(null, e);
     };
 
     const onAbort = () => {
@@ -403,22 +506,32 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       }
     });
 
-    child.on('close', (code) => {
-      childClosed = true;
-      cleanup();
-      if (isSettled()) return;
+    child.on('close', (code, signal) => {
+      resolveChildClose();
+
       const combined = `${stderrBuf}\n${stdoutBuf}`;
       if (looksLikeAuthFailure(combined)) {
-        fail(
-          new AuthError(
-            `claude rejected the subscription OAuth token (exit ${code}). ${firstLine(stderrBuf)}`,
-            RENEW_HINT,
-          ),
+        naturalExitError = new AuthError(
+          `claude rejected the subscription OAuth token (exit ${code}). ${firstLine(stderrBuf)}`,
+          RENEW_HINT,
         );
+      } else if (code !== 0 && signal === null) {
+        // A real nonzero exit is terminal even when Claude emitted partial text
+        // or tool_use before it exited. Only a signal caused by our bounded
+        // teardown is allowed to preserve an already captured result.
+        naturalExitError = new BridgeRunError(
+          `claude exited ${code}: ${firstLine(stderrBuf) || 'no output'}`,
+          502,
+        );
+      }
+
+      if (finalizationStarted) return;
+      if (naturalExitError) {
+        fail(naturalExitError);
         return;
       }
-      if (code !== 0 && !result.text && result.toolCalls.length === 0) {
-        fail(new BridgeRunError(`claude exited ${code}: ${firstLine(stderrBuf) || 'no output'}`, 502));
+      if (!terminalResultSeen) {
+        fail(new BridgeRunError('claude exited without a terminal result event', 502));
         return;
       }
       finish(result);
@@ -479,14 +592,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
           if (typeof evt.message?.model === 'string' && evt.message.model) {
             result.resolvedModel = evt.message.model;
           }
-          // Do not emit text or tool calls until both subscription-auth and
-          // included-quota evidence have arrived. This keeps streaming as
-          // fail-closed as the non-streaming response boundary.
-          const earlyEvidenceError = subscriptionEvidenceError(result);
-          if (earlyEvidenceError) {
-            fail(earlyEvidenceError);
-            return;
-          }
+          // Buffer text and tool calls until the terminal result or captured tool
+          // call has passed the response-boundary evidence checks. Event order is
+          // intentionally fail-closed: missing quota/auth evidence is rejected
+          // by finish(), never exposed as a partial response.
           // Capture usage here too: when we stop at tool_use we never reach the
           // `result` event, and a client that budgets context off token counts
           // would otherwise see zeros on every tool round-trip.
@@ -555,7 +664,12 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
               resetsAt: info.resetsAt,
             });
           }
-          if (info.status && info.status !== 'allowed') {
+          if (info.status === 'allowed_warning') {
+            log.warn('subscription quota is approaching its limit', {
+              status: info.status,
+              resetsAt: info.resetsAt,
+            });
+          } else if (info.status && info.status !== 'allowed') {
             log.warn('subscription quota not in "allowed" state', {
               status: info.status,
               resetsAt: info.resetsAt,
@@ -566,6 +680,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
         }
 
         case 'result': {
+          terminalResultSeen = true;
           // Claude Code exits 0 even when the API call failed. The failure is
           // structured: is_error, api_error_status, terminal_reason. Without
           // this the client would treat "Failed to authenticate. API Error:
@@ -597,7 +712,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
               }
             }
           }
-          finish(result);
+          finish(result, true);
           return;
         }
 

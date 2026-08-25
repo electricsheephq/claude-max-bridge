@@ -32,6 +32,10 @@ function result(): RunResult {
 
 test('subscription evidence accepts only explicit included quota', () => {
   assert.equal(subscriptionEvidenceError(result()), null);
+
+  const warning = result();
+  warning.rateLimit = { status: 'allowed_warning', isUsingOverage: false };
+  assert.equal(subscriptionEvidenceError(warning), null);
 });
 
 test('subscription evidence rejects missing or unsafe signals', () => {
@@ -114,12 +118,50 @@ test('process termination targets the detached POSIX group and Windows child', (
 
 test('process termination sends TERM then bounded KILL through the injectable seam', async () => {
   const signals: Array<[number, NodeJS.Signals]> = [];
+  let exists = true;
   await terminateProcessTree(321, {
     platform: 'darwin',
     graceMs: 0,
-    kill: (pid, signal) => signals.push([pid, signal]),
+    killWaitMs: 0,
+    pollMs: 1,
+    kill: (pid, signal) => {
+      if (signal === 0) {
+        if (!exists) {
+          const error = new Error('gone') as NodeJS.ErrnoException;
+          error.code = 'ESRCH';
+          throw error;
+        }
+        return;
+      }
+      signals.push([pid, signal]);
+      if (signal === 'SIGKILL') exists = false;
+    },
   });
   assert.deepEqual(signals, [[-321, 'SIGTERM'], [-321, 'SIGKILL']]);
+});
+
+test('process termination skips a delayed KILL after the group disappears', async () => {
+  const signals: NodeJS.Signals[] = [];
+  let exists = true;
+  await terminateProcessTree(321, {
+    platform: 'darwin',
+    graceMs: 0,
+    killWaitMs: 0,
+    pollMs: 1,
+    kill: (_pid, signal) => {
+      if (signal === 0) {
+        if (!exists) {
+          const error = new Error('gone') as NodeJS.ErrnoException;
+          error.code = 'ESRCH';
+          throw error;
+        }
+        return;
+      }
+      signals.push(signal);
+      if (signal === 'SIGTERM') exists = false;
+    },
+  });
+  assert.deepEqual(signals, ['SIGTERM']);
 });
 
 test('run cancellation transitions are idempotent', () => {

@@ -47,7 +47,9 @@ function sanitize(name: string): string {
 
 export function buildToolMapping(tools: OpenAiTool[] | undefined): ToolMapping {
   const exposed: ExposedTool[] = [];
-  const reverse: Record<string, string> = {};
+  // A null-prototype map makes names such as `toString`, `constructor`, and
+  // `__proto__` ordinary declared keys rather than inherited object members.
+  const reverse: Record<string, string> = Object.create(null) as Record<string, string>;
   const used = new Set<string>();
 
   for (const t of tools ?? []) {
@@ -87,9 +89,11 @@ export function toClientToolName(
     return null;
   }
   const stripped = claudeToolName.slice(prefix.length);
-  // Belt and braces: exact key first, then the '-'->'_' normalised key, in case
-  // a future Claude Code version round-trips the name differently again.
-  const mapped = reverse[stripped] ?? reverse[stripped.replace(/-/g, '_')];
-  if (mapped === undefined) throw new ToolMappingError(claudeToolName);
-  return mapped;
+  // Exact own-key lookup only. Do not accept a normalized alias that was not
+  // emitted by buildToolMapping: it can alias a different declared tool or a
+  // prototype property on a caller-supplied map.
+  if (!Object.prototype.hasOwnProperty.call(reverse, stripped)) {
+    throw new ToolMappingError(claudeToolName);
+  }
+  return reverse[stripped];
 }

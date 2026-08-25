@@ -456,6 +456,10 @@ path, which would disclose your local username.
 
 ## Not implemented
 
+- **Windows descendant cleanup** remains a documented P2. POSIX deployments use a
+  detached process group and bounded TERM/KILL cleanup; Windows currently bounds
+  cancellation to the Claude child itself. The supported deployment target is
+  macOS, with Linux treated as unverified.
 - **`toolLoop.owner: "claude"`** — a harness mode where Claude runs real MCP
   servers and owns the loop itself. More efficient (one session, native caching)
   but your client's guardrails, memory and compaction do not participate.

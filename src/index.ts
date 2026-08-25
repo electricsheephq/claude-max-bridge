@@ -89,6 +89,7 @@ const health = {
 
 const requestGate = new ConcurrencyGate(cfg.limits.maxConcurrentRequests);
 const activeRunControllers = new Set<AbortController>();
+const activeRequestPromises = new Set<Promise<void>>();
 let shuttingDown = false;
 
 /**
@@ -242,63 +243,19 @@ async function handleChatCompletions(
 
   health.requests += 1;
   const streaming = body.stream === true;
-  const id = `chatcmpl-${Date.now().toString(36)}`;
-
-  if (!streaming) {
-    const r = await runClaude(cfg, {
-      model,
-      systemPrompt: systemPrompt || undefined,
-      prompt,
-      tools: exposed,
-      reverseToolMap: reverse,
-      effort: body.reasoning_effort,
-      signal,
-    });
-    health.lastOkAt = new Date().toISOString();
-    health.lastApiKeySource = r.apiKeySource;
-    health.lastInitModel = r.initModel;
-    health.lastResolvedModel = r.resolvedModel;
-    health.lastContextWindow = r.contextWindow;
-    health.lastContextWindows = r.contextWindows;
-    health.lastModelRefusalFallback = r.modelRefusalFallback;
-    health.lastRateLimit = r.rateLimit;
-    if (r.rateLimit?.isUsingOverage === true) health.overageSeen = true;
-    json(res, 200, buildCompletion(cfg, body.model ?? model, r));
-    return;
-  }
-
-  res.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache',
-    connection: 'keep-alive',
-  });
-  res.write(sseChunk(body.model ?? model, id, { role: 'assistant', content: '' }, null));
-
   let r: RunResult;
-  try {
-    r = await runClaude(cfg, {
-      model,
-      systemPrompt: systemPrompt || undefined,
-      prompt,
-      tools: exposed,
-      reverseToolMap: reverse,
-      effort: body.reasoning_effort,
-      signal,
-      onTextDelta: (d) => res.write(sseChunk(body.model ?? model, id, { content: d }, null)),
-    });
-  } catch (e) {
-    // Stream already open: surface the error inside the stream, then close.
-    if (signal.aborted) {
-      res.end();
-      return;
-    }
-    const msg = e instanceof AuthError ? `${e.message} — ${e.hint}` : (e as Error).message;
-    res.write(`data: ${JSON.stringify({ error: { message: msg, type: 'bridge_error' } })}\n\n`);
-    res.write('data: [DONE]\n\n');
-    res.end();
-    recordError(e as Error);
-    return;
-  }
+  // Validation is deliberately completed before touching the response. A
+  // terminal overage/provider error after partial Claude text must remain an
+  // ordinary HTTP 429/502 so OpenAI clients can fail over.
+  r = await runClaude(cfg, {
+    model,
+    systemPrompt: systemPrompt || undefined,
+    prompt,
+    tools: exposed,
+    reverseToolMap: reverse,
+    effort: body.reasoning_effort,
+    signal,
+  });
 
   health.lastOkAt = new Date().toISOString();
   health.lastApiKeySource = r.apiKeySource;
@@ -310,10 +267,28 @@ async function handleChatCompletions(
   health.lastRateLimit = r.rateLimit;
   if (r.rateLimit?.isUsingOverage === true) health.overageSeen = true;
 
+  if (!streaming) {
+    json(res, 200, buildCompletion(cfg, body.model ?? model, r));
+    return;
+  }
+
+  const id = `chatcmpl-${Date.now().toString(36)}`;
+
+  // Headers and the initial SSE chunk are sent only after runClaude succeeds.
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  });
+  res.write(sseChunk(body.model ?? model, id, { role: 'assistant', content: '' }, null));
+
   if (r.kind === 'tool_calls') {
     res.write(sseToolCallsChunk(body.model ?? model, id, r.toolCalls));
     res.write(sseChunk(body.model ?? model, id, {}, 'tool_calls'));
   } else {
+    // runClaude buffers validation-safe text; release it only after headers are
+    // committed, so streaming success still carries the complete answer.
+    if (r.text) res.write(sseChunk(body.model ?? model, id, { content: r.text }, null));
     res.write(sseChunk(body.model ?? model, id, {}, 'stop'));
   }
   res.write('data: [DONE]\n\n');
@@ -324,6 +299,12 @@ function recordError(e: Error): void {
   health.lastError = e.message;
   health.lastErrorAt = new Date().toISOString();
   if (e instanceof AuthError) health.authFailures += 1;
+  // Rejected overage/quota evidence has no successful RunResult to feed the
+  // normal health update path. Preserve the conservative signal for operators
+  // without treating generic 429 admission failures as overage.
+  if (e instanceof BridgeRunError && e.status === 429 && /isUsingOverage=true/i.test(e.message)) {
+    health.overageSeen = true;
+  }
 }
 
 const server = http.createServer((req, res) => {
@@ -399,7 +380,8 @@ const server = http.createServer((req, res) => {
     req.once('aborted', abortDisconnected);
     res.once('close', abortDisconnected);
 
-    handleChatCompletions(req, res, controller.signal)
+    let requestPromise: Promise<void>;
+    requestPromise = handleChatCompletions(req, res, controller.signal)
       .catch((e: Error) => {
         recordError(e);
         if (controller.signal.aborted) {
@@ -440,7 +422,9 @@ const server = http.createServer((req, res) => {
         res.removeListener('close', abortDisconnected);
         activeRunControllers.delete(controller);
         ticket.release();
+        activeRequestPromises.delete(requestPromise);
       });
+    activeRequestPromises.add(requestPromise);
     return;
   }
 
@@ -463,15 +447,51 @@ server.listen(cfg.server.port, cfg.server.host, () => {
   log.info(`listening on http://${cfg.server.host}:${cfg.server.port}`);
 });
 
+const SHUTDOWN_NORMAL_WAIT_MS = 3000;
+const SHUTDOWN_FINAL_WAIT_MS = 500;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function closeHttpServer(): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+async function shutdownBridge(sig: 'SIGINT' | 'SIGTERM'): Promise<void> {
+  log.info(`${sig} — shutting down`);
+  for (const controller of activeRunControllers) {
+    controller.abort(new BridgeRunError('bridge shutting down', 503));
+  }
+
+  const closePromise = closeHttpServer();
+  const active = () => Promise.all([...activeRequestPromises]);
+
+  // The ordinary path waits for each request's runClaude promise, which now
+  // includes group teardown and temporary-state cleanup. server.close alone is
+  // insufficient after a client disconnects because no socket may remain open.
+  await Promise.race([active(), delay(SHUTDOWN_NORMAL_WAIT_MS)]);
+
+  // Final cancellation is deliberately repeated after the normal bounded
+  // window. The hard fallback is an escape hatch only after we have attempted
+  // the same cancellation/cleanup contract one last time.
+  for (const controller of activeRunControllers) {
+    controller.abort(new BridgeRunError('bridge shutdown final cancellation', 503));
+  }
+  await Promise.race([active(), delay(SHUTDOWN_FINAL_WAIT_MS)]);
+  await Promise.race([closePromise, delay(SHUTDOWN_FINAL_WAIT_MS)]);
+  process.exit(0);
+}
+
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log.info(`${sig} — shutting down`);
-    for (const controller of activeRunControllers) {
-      controller.abort(new BridgeRunError('bridge shutting down', 503));
-    }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    void shutdownBridge(sig).catch((e: Error) => {
+      log.error(`shutdown failed: ${e.message}`);
+      process.exit(1);
+    });
   });
 }

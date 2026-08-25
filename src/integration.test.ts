@@ -1,0 +1,422 @@
+// Quota-free black-box integration harness: the fake executable is created only
+// under a temporary directory and never touches the production checkout.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const HERE = dirname(fileURLToPath(import.meta.url));
+const INDEX = join(HERE, 'index.js');
+
+interface ResponseData {
+    status: number;
+    headers: http.IncomingHttpHeaders;
+    body: string;
+}
+
+interface BridgeHarness {
+    root: string;
+    port: number;
+    marker: string;
+    process: ChildProcess;
+}
+
+interface IntegrationCase {
+    name: string;
+    scenario: string;
+    run: (harness: BridgeHarness) => Promise<void>;
+}
+
+const FAKE_CLAUDE = String.raw `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+
+const scenario = process.env.FAKE_CLAUDE_SCENARIO;
+const marker = process.env.FAKE_CLAUDE_MARKER;
+const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+const init = () => emit({
+  type: 'system',
+  subtype: 'init',
+  apiKeySource: 'none',
+  tools: [],
+  session_id: 'fake-session',
+  model: 'fake-model',
+});
+const quota = (overage = false, status = 'allowed') => emit({
+  type: 'rate_limit_event',
+  rate_limit_info: { status, isUsingOverage: overage },
+});
+const assistant = (content) => emit({
+  type: 'assistant',
+  message: { model: 'fake-model', content },
+});
+const result = (extra = {}) => emit({
+  type: 'result',
+  result: 'fake answer',
+  is_error: false,
+  usage: { input_tokens: 1, output_tokens: 1 },
+  modelUsage: { 'fake-model': { contextWindow: 1000 } },
+  ...extra,
+});
+
+function residentDescendant() {
+  process.on('SIGTERM', () => {});
+  const descendant = spawn(process.execPath, [
+    '-e',
+    "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)",
+  ], { stdio: 'ignore' });
+  writeFileSync(marker, JSON.stringify({ leaderPid: process.pid, descendantPid: descendant.pid }));
+}
+
+if (scenario === 'success-linger') {
+  residentDescendant();
+  init();
+  quota();
+  result();
+  setInterval(() => {}, 1000);
+} else if (scenario === 'success-warning') {
+  init();
+  quota(false, 'allowed_warning');
+  result();
+} else if (scenario === 'hang') {
+  residentDescendant();
+  init();
+  quota();
+  setInterval(() => {}, 1000);
+} else if (scenario === 'partial-nonzero') {
+  init();
+  quota();
+  assistant([{ type: 'text', text: 'partial before exit' }]);
+  setTimeout(() => process.exit(7), 20);
+} else if (scenario === 'partial-zero-no-result') {
+  init();
+  quota();
+  assistant([{ type: 'text', text: 'partial without terminal result' }]);
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'overage') {
+  init();
+  quota(true);
+  assistant([{ type: 'text', text: 'partial before overage' }]);
+  result();
+} else if (scenario === 'partial-terminal') {
+  init();
+  quota();
+  assistant([{ type: 'text', text: 'partial before terminal failure' }]);
+  result({ result: 'terminal provider failure', is_error: true, api_error_status: 500 });
+} else if (scenario === 'undeclared-tool') {
+  init();
+  quota();
+  assistant([{ type: 'tool_use', id: 'fake-call', name: 'mcp__client__not_declared', input: {} }]);
+  setInterval(() => {}, 1000);
+} else {
+  process.stderr.write('unknown fake scenario\n');
+  process.exit(64);
+}
+`;
+function sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!(await predicate())) {
+        if (Date.now() >= deadline)
+            throw new Error('timed out waiting for fake bridge state');
+        await sleep(20);
+    }
+}
+function pidAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+async function freePort(): Promise<number> {
+    const server = net.createServer();
+    await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string')
+        throw new Error('failed to allocate test port');
+    const port = address.port;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return port;
+}
+function request(
+    port: number,
+    body: Record<string, unknown>,
+    onRequest?: (req: http.ClientRequest) => void,
+): Promise<ResponseData> {
+    return new Promise<ResponseData>((resolve, reject) => {
+        const req = http.request({
+            host: '127.0.0.1',
+            port,
+            path: '/v1/chat/completions',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+        }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+        });
+        req.on('error', reject);
+        onRequest?.(req);
+        req.end(JSON.stringify(body));
+    });
+}
+async function health(port: number): Promise<ResponseData> {
+    return new Promise<ResponseData>((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: '/health' }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+        });
+        req.on('error', reject);
+    });
+}
+async function startBridge(scenario: string): Promise<BridgeHarness> {
+    const root = mkdtempSync(join(tmpdir(), 'claude-max-bridge-integration-'));
+    const port = await freePort();
+    const marker = join(root, 'residency.json');
+    const token = join(root, 'oauth-token');
+    const fake = join(root, 'fake-claude');
+    const config = join(root, 'bridge.config.json5');
+    // Preserve the required test-only token shape without checking a
+    // credential-looking literal into source.
+    writeFileSync(token, ['sk', 'ant', 'oat', 'integration-test-fixture'].join('-'), { mode: 0o600 });
+    writeFileSync(fake, FAKE_CLAUDE, { mode: 0o755 });
+    writeFileSync(config, JSON.stringify({
+        server: { host: '127.0.0.1', port, authToken: false },
+        claude: { path: fake },
+        auth: { tokenFile: token, clearEnv: [], allowMeteredKey: false },
+        toolLoop: {
+            owner: 'client',
+            builtinTools: [],
+            mcpServerName: 'client',
+            permissionMode: 'default',
+            strictMcpConfig: true,
+            settingSources: '',
+            injectDiscoveryHint: false,
+            injectToolNames: false,
+        },
+        systemPrompt: { mode: 'append', warnOverChars: 100000, detectOverage: false, overagePatterns: [] },
+        workspace: { cwd: join(root, 'workspace') },
+        session: { mode: 'stateless' },
+        models: { default: 'fake-model' },
+        limits: {
+            requestTimeoutMs: 2000,
+            maxTurnRawBytes: 100000,
+            maxTurnLines: 100,
+            maxRequestBodyBytes: 100000,
+            maxConcurrentRequests: 2,
+        },
+        logging: { level: 'error' },
+    }));
+    const child = spawn(process.execPath, [INDEX, '--config', config], {
+        cwd: root,
+        env: {
+            ...process.env,
+            FAKE_CLAUDE_SCENARIO: scenario,
+            FAKE_CLAUDE_MARKER: marker,
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    child.stderr?.resume();
+    await waitFor(() => child.exitCode === null && child.signalCode === null && existsSync(config));
+    await waitFor(async () => {
+        try {
+            return (await health(port)).status === 200;
+        }
+        catch {
+            return false;
+        }
+    });
+    return { root, port, marker, process: child };
+}
+async function stopBridge(harness: BridgeHarness): Promise<void> {
+    if (harness.process.exitCode === null && harness.process.signalCode === null) {
+        harness.process.kill('SIGTERM');
+        await Promise.race([
+            new Promise<void>((resolve) => harness.process.once('exit', () => resolve())),
+            sleep(6000),
+        ]);
+    }
+    if (harness.process.exitCode === null && harness.process.signalCode === null) {
+        harness.process.kill('SIGKILL');
+        await new Promise<void>((resolve) => harness.process.once('exit', () => resolve()));
+    }
+    rmSync(harness.root, { recursive: true, force: true });
+}
+function body() {
+    return { model: 'default', messages: [{ role: 'user', content: 'hello' }] };
+}
+const tests: IntegrationCase[] = [
+    {
+        name: 'live HTTP success waits for detached subtree teardown and cleans residency',
+        scenario: 'success-linger',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 200);
+            assert.match(response.body, /fake answer/);
+            const pids = JSON.parse(readFileSync(h.marker, 'utf8'));
+            await waitFor(() => !pidAlive(pids.leaderPid) && !pidAlive(pids.descendantPid));
+        },
+    },
+    {
+        name: 'live HTTP strict tool rejection is typed and fail-closed',
+        scenario: 'undeclared-tool',
+        run: async (h) => {
+            const response = await request(h.port, {
+                ...body(),
+                tools: [{ type: 'function', function: { name: 'declared' } }],
+            });
+            assert.equal(response.status, 502);
+            assert.match(response.body, /undeclared MCP tool/);
+        },
+    },
+    {
+        name: 'live HTTP accepts allowed_warning only with explicit no-overage evidence',
+        scenario: 'success-warning',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 200);
+            assert.match(response.body, /fake answer/);
+            const observedHealth = JSON.parse((await health(h.port)).body);
+            assert.equal(observedHealth.overageSeen, false);
+            assert.equal(observedHealth.lastRateLimit.status, 'allowed_warning');
+            assert.equal(observedHealth.lastRateLimit.isUsingOverage, false);
+        },
+    },
+    {
+        name: 'live HTTP natural nonzero exit fails after partial assistant output',
+        scenario: 'partial-nonzero',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /claude exited 7/);
+            assert.doesNotMatch(response.body, /partial before exit/);
+        },
+    },
+    {
+        name: 'live HTTP zero exit without terminal result fails after partial assistant output',
+        scenario: 'partial-zero-no-result',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /without a terminal result event/);
+            assert.doesNotMatch(response.body, /partial without terminal result/);
+        },
+    },
+    {
+        name: 'live HTTP streaming overage fails before headers with JSON 429',
+        scenario: 'overage',
+        run: async (h) => {
+            const response = await request(h.port, { ...body(), stream: true });
+            assert.equal(response.status, 429);
+            assert.match(String(response.headers['content-type']), /application\/json/);
+            assert.doesNotMatch(String(response.headers['content-type']), /text\/event-stream/);
+            assert.match(response.body, /isUsingOverage=true/);
+            assert.doesNotMatch(response.body, /partial before overage/);
+            const observedHealth = JSON.parse((await health(h.port)).body);
+            assert.equal(observedHealth.overageSeen, true);
+        },
+    },
+    {
+        name: 'live HTTP streaming terminal failure stays a JSON 502 after partial text',
+        scenario: 'partial-terminal',
+        run: async (h) => {
+            const response = await request(h.port, { ...body(), stream: true });
+            assert.equal(response.status, 502);
+            assert.match(String(response.headers['content-type']), /application\/json/);
+            assert.doesNotMatch(response.body, /partial before terminal failure/);
+        },
+    },
+];
+for (const testCase of tests) {
+    test(testCase.name, async () => {
+        const harness = await startBridge(testCase.scenario);
+        try {
+            await testCase.run(harness);
+        }
+        finally {
+            await stopBridge(harness);
+        }
+    });
+}
+test('live HTTP client disconnect tears down the whole fake subtree before the bridge request settles', async () => {
+    const harness = await startBridge('hang');
+    try {
+        let requestError = null;
+        let requestDone!: () => void;
+        const done = new Promise<void>((resolve) => { requestDone = resolve; });
+        const req = http.request({
+            host: '127.0.0.1',
+            port: harness.port,
+            path: '/v1/chat/completions',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+        });
+        req.on('response', (res) => res.resume());
+        req.on('error', (error) => { requestError = error; requestDone(); });
+        req.end(JSON.stringify(body()));
+        await waitFor(() => existsSync(harness.marker));
+        const pids = JSON.parse(readFileSync(harness.marker, 'utf8'));
+        req.destroy();
+        await Promise.race([done, sleep(2000)]);
+        await waitFor(() => !pidAlive(pids.leaderPid) && !pidAlive(pids.descendantPid));
+        assert.ok(requestError || req.destroyed);
+        assert.equal((await health(harness.port)).status, 200);
+    }
+    finally {
+        await stopBridge(harness);
+    }
+});
+test('live SIGTERM awaits shutdown cleanup for a TERM-ignoring fake subtree', async () => {
+    const harness = await startBridge('hang');
+    try {
+        const requestPromise = request(harness.port, body()).catch(() => null);
+        await waitFor(() => existsSync(harness.marker));
+        const pids = JSON.parse(readFileSync(harness.marker, 'utf8'));
+        const started = Date.now();
+        harness.process.kill('SIGTERM');
+        const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+            harness.process.once('exit', (code, signal) => resolve({ code, signal }));
+        });
+        await requestPromise;
+        assert.equal(exit.code, 0);
+        assert.equal(exit.signal, null);
+        assert.ok(Date.now() - started >= 300, 'shutdown returned before bounded subtree teardown');
+        assert.equal(pidAlive(pids.leaderPid), false);
+        assert.equal(pidAlive(pids.descendantPid), false);
+    }
+    finally {
+        await stopBridge(harness);
+    }
+});
+
+test('live HTTP admission keeps the default Hermes overlap at two and rejects excess with Retry-After', async () => {
+    const harness = await startBridge('hang');
+    try {
+        const first = request(harness.port, body()).catch(() => null);
+        const second = request(harness.port, body()).catch(() => null);
+        await waitFor(async () => {
+            const observed = JSON.parse((await health(harness.port)).body);
+            return observed.activeRequests === 2;
+        });
+        const rejected = await request(harness.port, body());
+        assert.equal(rejected.status, 429);
+        assert.equal(rejected.headers['retry-after'], '1');
+        const observed = JSON.parse((await health(harness.port)).body);
+        assert.ok(observed.concurrencyRejections >= 1);
+        harness.process.kill('SIGTERM');
+        await Promise.all([first, second]);
+    }
+    finally {
+        await stopBridge(harness);
+    }
+});
