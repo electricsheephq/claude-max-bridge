@@ -77,7 +77,7 @@ if (scenario === 'success-linger') {
   init();
   quota();
   result();
-  setInterval(() => {}, 1000);
+  setTimeout(() => process.exit(0), 20);
 } else if (scenario === 'success-warning') {
   init();
   quota(false, 'allowed_warning');
@@ -99,6 +99,59 @@ if (scenario === 'success-linger') {
   init();
   quota();
   assistant([{ type: 'text', text: 'not logged in — please authenticate' }], () => setTimeout(() => process.exit(7), 20));
+} else if (scenario === 'auth-stderr-nonzero') {
+  init();
+  quota();
+  process.stderr.write('failed to authenticate: oauth token has expired\n', () => setTimeout(() => process.exit(7), 20));
+} else if (scenario === 'delayed-nonzero-after-result') {
+  init();
+  quota();
+  result();
+  setTimeout(() => process.exit(7), 120);
+} else if (scenario === 'delayed-zero-after-result') {
+  init();
+  quota();
+  result();
+  setTimeout(() => process.exit(0), 180);
+} else if (scenario === 'missing-quota') {
+  init();
+  result();
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'tool-use-allowed') {
+  init();
+  assistant([{ type: 'tool_use', id: 'call-1', name: 'mcp__client__declared', input: { x: 1 } }]);
+  quota();
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'tool-use-multiple-allowed') {
+  init();
+  assistant([
+    { type: 'tool_use', id: 'call-1', name: 'mcp__client__first', input: { x: 1 } },
+    { type: 'tool_use', id: 'call-2', name: 'mcp__client__second', input: { x: 2 } },
+  ]);
+  quota();
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'tool-use-missing-quota') {
+  init();
+  assistant([{ type: 'tool_use', id: 'call-1', name: 'mcp__client__declared', input: {} }]);
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'tool-use-overage') {
+  init();
+  assistant([{ type: 'tool_use', id: 'call-1', name: 'mcp__client__declared', input: {} }]);
+  quota(true);
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'native-bash') {
+  init();
+  assistant([{ type: 'tool_use', id: 'native-1', name: 'Bash', input: { command: 'echo unsafe' } }]);
+  quota();
+  result();
+  setTimeout(() => process.exit(0), 20);
+} else if (scenario === 'identity-lost') {
+  writeFileSync(marker, JSON.stringify({ leaderPid: process.pid }));
+  init();
+  quota();
+  result();
+  setTimeout(() => process.kill(process.ppid, 'SIGKILL'), 20);
+  setInterval(() => {}, 1000);
 } else if (scenario === 'overage') {
   init();
   quota(true);
@@ -287,7 +340,7 @@ async function startBridge(scenario: string): Promise<BridgeHarness> {
         });
         let spawnError: Error | null = null;
         child.once('error', (error) => { spawnError = error; });
-        child.stderr?.resume();
+        child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
         await waitFor(() => {
             if (spawnError) throw spawnError;
             return child?.exitCode === null && child?.signalCode === null && existsSync(config);
@@ -335,8 +388,12 @@ async function stopBridge(harness: BridgeHarness): Promise<void> {
     }
     rmSync(harness.root, { recursive: true, force: true });
 }
-function body() {
-    return { model: 'default', messages: [{ role: 'user', content: 'hello' }] };
+function body(tools?: unknown[]) {
+    return {
+        model: 'default',
+        messages: [{ role: 'user', content: 'hello' }],
+        ...(tools ? { tools } : {}),
+    };
 }
 const tests: IntegrationCase[] = [
     {
@@ -348,6 +405,102 @@ const tests: IntegrationCase[] = [
             assert.match(response.body, /fake answer/);
             const pids = JSON.parse(readFileSync(h.marker, 'utf8'));
             await waitFor(() => !pidAlive(pids.leaderPid) && !pidAlive(pids.descendantPid));
+        },
+    },
+    {
+        name: 'live HTTP tool_use waits for allowed quota and natural zero close',
+        scenario: 'tool-use-allowed',
+        run: async (h) => {
+            const response = await request(h.port, {
+                ...body([{ type: 'function', function: { name: 'declared' } }]),
+                stream: true,
+            });
+            assert.equal(response.status, 200);
+            assert.match(response.body, /tool_calls/);
+            assert.match(response.body, /declared/);
+            assert.match(response.body, /call-1/);
+        },
+    },
+    {
+        name: 'live HTTP preserves multiple mapped tool calls and exclusive content',
+        scenario: 'tool-use-multiple-allowed',
+        run: async (h) => {
+            const response = await request(h.port, {
+                ...body([
+                    { type: 'function', function: { name: 'first' } },
+                    { type: 'function', function: { name: 'second' } },
+                ]),
+            });
+            assert.equal(response.status, 200);
+            const parsed = JSON.parse(response.body);
+            const message = parsed.choices[0].message;
+            assert.equal(message.content, null);
+            assert.deepEqual(message.tool_calls.map((call: any) => call.function.name), ['first', 'second']);
+        },
+    },
+    {
+        name: 'live HTTP tool_use missing quota fails at natural stream completion',
+        scenario: 'tool-use-missing-quota',
+        run: async (h) => {
+            const response = await request(h.port, {
+                ...body([{ type: 'function', function: { name: 'declared' } }]),
+                stream: true,
+            });
+            assert.equal(response.status, 502);
+            assert.match(response.body, /omitted rate_limit_event/);
+            assert.doesNotMatch(response.body, /tool_calls/);
+        },
+    },
+    {
+        name: 'live HTTP unsafe quota after tool_use fails before any answer',
+        scenario: 'tool-use-overage',
+        run: async (h) => {
+            const response = await request(h.port, {
+                ...body([{ type: 'function', function: { name: 'declared' } }]),
+            });
+            assert.equal(response.status, 429);
+            assert.doesNotMatch(response.body, /tool_calls/);
+        },
+    },
+    {
+        name: 'live HTTP native Bash is terminal even when a valid result follows',
+        scenario: 'native-bash',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /forbidden native tool/);
+            assert.doesNotMatch(response.body, /fake answer/);
+        },
+    },
+    {
+        name: 'live HTTP delayed nonzero after result is not converted to success',
+        scenario: 'delayed-nonzero-after-result',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /claude exited 7/);
+            assert.doesNotMatch(response.body, /fake answer/);
+        },
+    },
+    {
+        name: 'live HTTP waits for genuine zero close after terminal result',
+        scenario: 'delayed-zero-after-result',
+        run: async (h) => {
+            const started = Date.now();
+            const response = await request(h.port, body());
+            assert.equal(response.status, 200);
+            assert.match(response.body, /fake answer/);
+            assert.ok(Date.now() - started >= 120);
+        },
+    },
+    {
+        name: 'live HTTP missing quota after valid result fails before headers',
+        scenario: 'missing-quota',
+        run: async (h) => {
+            const response = await request(h.port, { ...body(), stream: true });
+            assert.equal(response.status, 502);
+            assert.match(response.body, /omitted rate_limit_event/);
+            assert.doesNotMatch(String(response.headers['content-type']), /text\/event-stream/);
         },
     },
     {
@@ -407,6 +560,16 @@ const tests: IntegrationCase[] = [
         },
     },
     {
+        name: 'live HTTP natural nonzero classifies auth only after stderr drain',
+        scenario: 'auth-stderr-nonzero',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /authentication_error/);
+            assert.match(response.body, /Renew with:/);
+        },
+    },
+    {
         name: 'live HTTP streaming overage fails before headers with JSON 429',
         scenario: 'overage',
         run: async (h) => {
@@ -443,6 +606,7 @@ const tests: IntegrationCase[] = [
             assert.equal(observedHealth.lastRateLimit.status, 'rejected');
             assert.equal(observedHealth.lastRateLimit.isUsingOverage, false);
             assert.equal(observedHealth.overageSeen, false);
+            assert.equal(observedHealth.status, 'degraded');
         },
     },
     {
@@ -513,6 +677,52 @@ test('live SIGTERM awaits shutdown cleanup for a TERM-ignoring fake subtree', as
         assert.equal(pidAlive(pids.descendantPid), false);
     }
     finally {
+        await stopBridge(harness);
+    }
+});
+
+test('live supervisor reaps its reserved group after hard parent death', async () => {
+    const harness = await startBridge('hang');
+    try {
+        const requestPromise = request(harness.port, body()).catch(() => null);
+        await waitFor(() => existsSync(harness.marker));
+        const pids = JSON.parse(readFileSync(harness.marker, 'utf8'));
+        harness.process.kill('SIGKILL');
+        await new Promise<void>((resolve) => harness.process.once('exit', () => resolve()));
+        await requestPromise;
+        await waitFor(() => !pidAlive(pids.leaderPid) && !pidAlive(pids.descendantPid));
+    }
+    finally {
+        await stopBridge(harness);
+    }
+});
+
+test('live HTTP unresolved sentinel residency poisons admission and blocks later chats', async () => {
+    const harness = await startBridge('identity-lost');
+    let workerPid: number | null = null;
+    try {
+        const first = await request(harness.port, body());
+        assert.equal(first.status, 503);
+        assert.match(first.body, /admission is blocked until restart/);
+        workerPid = JSON.parse(readFileSync(harness.marker, 'utf8')).leaderPid;
+        const second = await request(harness.port, body());
+        assert.equal(second.status, 503);
+        assert.match(second.body, /admission is blocked until restart/);
+        const observed = JSON.parse((await health(harness.port)).body);
+        assert.equal(observed.status, 'blocked');
+        assert.equal(observed.admission, 'blocked');
+        assert.equal(observed.blockedReason, 'worker_residency_unresolved');
+        assert.equal(observed.activeRequests, 1);
+    }
+    finally {
+        if (workerPid !== null && pidAlive(workerPid)) {
+            try {
+                process.kill(workerPid, 'SIGKILL');
+            }
+            catch {
+                // The unresolved test worker may have exited during cleanup.
+            }
+        }
         await stopBridge(harness);
     }
 });

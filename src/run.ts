@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,7 @@ export { BridgeRunError } from './errors.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DUMMY_MCP = join(HERE, 'mcp-dummy.js');
+const SUPERVISOR = join(HERE, 'supervisor.js');
 
 export interface CapturedToolCall {
   id: string;
@@ -77,9 +79,16 @@ export class RunCancellation {
   }
 }
 
+export interface ProcessIdentityProof {
+  /** The nonce-bearing detached sentinel that owns the original PGID. */
+  sentinelPid: number;
+  /** Remains true only while the parent still owns the verified sentinel. */
+  isAlive: () => boolean;
+}
+
 export interface ProcessKillDeps {
   platform?: NodeJS.Platform;
-  /** Supports signal 0 for a group-existence probe. */
+  /** Supports signal 0 for a group-existence probe, never as identity proof. */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   /** Bounded TERM grace period before the KILL attempt. */
   graceMs?: number;
@@ -87,9 +96,11 @@ export interface ProcessKillDeps {
   killWaitMs?: number;
   /** Poll interval for group-existence probes. */
   pollMs?: number;
+  /** Identity-bearing proof required before POSIX group KILL. */
+  identity?: ProcessIdentityProof;
 }
 
-/** A detached POSIX child owns a process group whose id is its pid. */
+/** A detached POSIX sentinel owns a process group whose id is its pid. */
 export function terminationTarget(pid: number, platform: NodeJS.Platform = process.platform): number {
   return platform === 'win32' ? pid : -Math.abs(pid);
 }
@@ -100,16 +111,12 @@ function groupExists(target: number, kill: (pid: number, signal: NodeJS.Signals 
     return true;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    // EPERM means the group exists but is not signalable by this process. It is
-    // still unsafe to treat that as gone and risk a later PID/group reuse.
     if (code === 'EPERM') return true;
     if (code === 'ESRCH') return false;
     log.debug('process-group existence probe failed; treating group as present', {
       target,
       error: (e as Error).message,
     });
-    // Unknown probe failures are not proof that the group is gone. Keep the
-    // conservative TERM/KILL path rather than risking skipped descendant cleanup.
     return true;
   }
 }
@@ -130,54 +137,66 @@ async function waitForGroupGone(
   return !groupExists(target, kill);
 }
 
+function unresolvedResidency(
+  reason: 'identity_unproven' | 'identity_lost' | 'group_survived',
+): BridgeRunError {
+  return new BridgeRunError(
+    'claude worker residency could not be proven clear; bridge admission is blocked until restart',
+    503,
+    'Restart the bridge before sending another subscription request.',
+    { residency: { kind: 'unresolved_residency', reason } },
+  );
+}
+
 /**
- * TERM the whole detached group, then KILL it only if the same group still
- * exists after a bounded grace period. The existence probes are deliberate:
- * once a leader/group disappears, blindly sending delayed KILL can target a
- * different process group after PID reuse. The post-KILL wait is bounded too,
- * so callers can safely use this in request and service shutdown paths.
+ * Tear down a worker group without treating PID/PGID existence as identity.
+ * On POSIX, a nonce-verified detached sentinel must still own the group before
+ * TERM and before final KILL. If that proof is absent or lost, no KILL is sent.
  */
 export async function terminateProcessTree(pid: number, deps: ProcessKillDeps = {}): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) return;
-  const target = terminationTarget(pid, deps.platform ?? process.platform);
+  const platform = deps.platform ?? process.platform;
+  const target = terminationTarget(pid, platform);
   const kill = deps.kill ?? ((targetPid, signal) => process.kill(targetPid, signal));
   const graceMs = deps.graceMs ?? 250;
   const killWaitMs = deps.killWaitMs ?? 250;
   const pollMs = Math.max(1, deps.pollMs ?? 10);
 
-  // A child can close before a descendant does. Probe the group, not just the
-  // leader, so leader-close never skips descendant cleanup.
+  // A naturally closed leader may leave no group. This existence check only
+  // proves there is nothing to clean; it is never used as identity proof.
   if (!groupExists(target, kill)) return;
+
+  if (platform !== 'win32') {
+    const identity = deps.identity;
+    if (!identity || identity.sentinelPid !== pid) throw unresolvedResidency('identity_unproven');
+    if (!identity.isAlive()) throw unresolvedResidency('identity_lost');
+  }
 
   try {
     kill(target, 'SIGTERM');
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ESRCH') return;
-    log.debug('process-group TERM failed', { pid, error: (e as Error).message });
+    throw unresolvedResidency(platform === 'win32' ? 'group_survived' : 'identity_lost');
   }
 
   if (await waitForGroupGone(target, kill, graceMs, pollMs)) return;
 
-  // Re-probe immediately before KILL. This is the PID-reuse guard and avoids a
-  // blind delayed KILL after the original group has already gone away.
-  if (groupExists(target, kill)) {
-    try {
-      kill(target, 'SIGKILL');
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
-        log.debug('process-group KILL failed after TERM grace period', {
-          pid,
-          error: (e as Error).message,
-        });
-      }
+  // The sentinel ignores TERM and keeps the original PGID reserved. A false
+  // identity proof here is a hard stop: never signal a reused group.
+  if (platform !== 'win32' && !deps.identity?.isAlive()) {
+    throw unresolvedResidency('identity_lost');
+  }
+
+  try {
+    kill(target, 'SIGKILL');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') {
+      throw unresolvedResidency(platform === 'win32' ? 'group_survived' : 'identity_lost');
     }
   }
 
   if (!(await waitForGroupGone(target, kill, killWaitMs, pollMs))) {
-    throw new BridgeRunError(
-      `claude process group ${target} remained resident after bounded TERM/KILL teardown`,
-      502,
-    );
+    throw unresolvedResidency('group_survived');
   }
 }
 
@@ -334,14 +353,20 @@ export async function runClaude(
   });
 
   return await new Promise<RunResult>((resolvePromise, rejectPromise) => {
-    const child = (deps.spawn ?? spawn)(cfg.claude.path, args, {
-      cwd: cfg.workspace.cwd,
-      env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      // On POSIX this makes the Claude process the leader of its own group so
-      // the group signal below also reaches the generated dummy-MCP child.
-      detached: process.platform !== 'win32',
-    });
+    const useSupervisor = !deps.spawn && process.platform !== 'win32';
+    const supervisorNonce = useSupervisor ? randomUUID() : null;
+    const child = (deps.spawn ?? spawn)(
+      useSupervisor ? process.execPath : cfg.claude.path,
+      useSupervisor ? [SUPERVISOR, cfg.claude.path, ...args] : args,
+      {
+        cwd: cfg.workspace.cwd,
+        env: useSupervisor ? { ...childEnv, CMB_SUPERVISOR_NONCE: supervisorNonce! } : childEnv,
+        stdio: useSupervisor ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+        // The compiled supervisor is the POSIX group leader. Windows keeps the
+        // documented direct-child path until native job-object support exists.
+        detached: useSupervisor,
+      },
+    );
 
     const result: RunResult = {
       kind: 'text',
@@ -371,7 +396,17 @@ export async function runClaude(
     let hooksReleased = false;
     let finalizationStarted = false;
     let terminalResultSeen = false;
-    let naturalExitError: Error | null = null;
+    let workerExitSeen = false;
+    let workerCloseSeen = false;
+    let workerStdoutEnded = !useSupervisor;
+    let workerStderrEnded = !useSupervisor;
+    let workerExitCode: number | null = null;
+    let workerExitSignal: NodeJS.Signals | null = null;
+    let supervisorReady = !useSupervisor;
+    let supervisorControlClosed = false;
+    let supervisorClosed = false;
+    let supervisorWorkerPid: number | null = null;
+    let workerSpawned = !useSupervisor;
     let resolveChildClose!: () => void;
     const childClosePromise = new Promise<void>((resolve) => {
       resolveChildClose = resolve;
@@ -401,18 +436,26 @@ export async function runClaude(
 
     const stopChildTree = (): Promise<void> => {
       if (teardownPromise) return teardownPromise;
-      if (typeof child.pid === 'number') {
-        // Do not skip this just because the leader has already closed: a
-        // descendant can keep the detached process group resident.
-        teardownPromise = terminateProcessTree(child.pid);
+      if (typeof child.pid === 'number' && useSupervisor) {
+        log.debug('teardown sentinel proof', {
+          ready: supervisorReady,
+          controlClosed: supervisorControlClosed,
+          sentinelClosed: supervisorClosed,
+          workerPidReported: supervisorWorkerPid !== null,
+        });
+        const identity: ProcessIdentityProof = {
+          sentinelPid: child.pid,
+          isAlive: () => supervisorReady && !supervisorControlClosed && !supervisorClosed,
+        };
+        teardownPromise = terminateProcessTree(child.pid, { identity });
+      } else if (typeof child.pid === 'number') {
+        teardownPromise = terminateProcessTree(child.pid, { platform: process.platform });
       } else {
         try {
           child.kill('SIGKILL');
         } catch {
           /* ignore */
         }
-        // A spawn error may leave no pid. Keep the promise bounded while giving
-        // Node a chance to deliver the child close event before cleanup.
         teardownPromise = Promise.race([
           childClosePromise,
           new Promise<void>((resolve) => setTimeout(resolve, 250)),
@@ -421,32 +464,21 @@ export async function runClaude(
       return teardownPromise;
     };
 
-    const finalize = (r: RunResult | null, e: Error | null, waitForNaturalExit = false) => {
+    const finalize = (r: RunResult | null, e: Error | null) => {
       if (finalizationStarted) return;
       finalizationStarted = true;
       lifecycle.settle();
       releaseHooks();
       void (async () => {
-        // A terminal result normally precedes the leader's natural exit by only
-        // a turn of the event loop. Observe that exit briefly before sending
-        // TERM, so a genuine nonzero code cannot be converted into our signal.
-        if (r && waitForNaturalExit) {
-          await Promise.race([
-            childClosePromise,
-            new Promise<void>((resolve) => setTimeout(resolve, 100)),
-          ]);
+        let teardownError: Error | null = null;
+        try {
+          await stopChildTree();
+        } catch (error) {
+          teardownError = error as Error;
         }
-        await stopChildTree();
-        // The group probe is authoritative for descendant residency. Give the
-        // leader's close event a short bounded opportunity to publish its exit
-        // code so a natural nonzero exit cannot be mistaken for success.
-        await Promise.race([
-          childClosePromise,
-          new Promise<void>((resolve) => setTimeout(resolve, 100)),
-        ]);
         cleanup();
 
-        const finalError = e ?? naturalExitError;
+        const finalError = teardownError ?? e;
         if (finalError) {
           rejectPromise(finalError);
           return;
@@ -468,14 +500,54 @@ export async function runClaude(
       });
     };
 
-    const finish = (r: RunResult, waitForNaturalExit = false) => {
+    const finish = (r: RunResult) => {
       if (isSettled()) return;
       const evidenceError = subscriptionEvidenceError(r);
       if (evidenceError) {
         fail(evidenceError);
         return;
       }
-      finalize(r, null, waitForNaturalExit);
+      finalize(r, null);
+    };
+
+    const observeWorkerExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (workerExitSeen) return;
+      workerExitSeen = true;
+      workerExitCode = code;
+      workerExitSignal = signal;
+    };
+
+    const maybeFinish = () => {
+      if (
+        isSettled() ||
+        finalizationStarted ||
+        !workerSpawned ||
+        !workerExitSeen ||
+        !workerCloseSeen ||
+        !workerStdoutEnded ||
+        !workerStderrEnded
+      ) return;
+      if (workerExitSignal !== null || workerExitCode !== 0) {
+        if (workerExitSignal === null && workerExitCode !== null && looksLikeAuthFailure(stderrBuf)) {
+          fail(new AuthError(
+            `claude rejected the subscription OAuth token (exit ${workerExitCode}). ${firstLine(stderrBuf)}`,
+            RENEW_HINT,
+          ));
+        } else {
+          fail(new BridgeRunError(
+            workerExitSignal === null
+              ? `claude exited ${workerExitCode ?? 'unknown'}: ${firstLine(stderrBuf) || 'no output'}`
+              : `claude terminated by ${workerExitSignal}: ${firstLine(stderrBuf) || 'no output'}`,
+            502,
+          ));
+        }
+        return;
+      }
+      if (!terminalResultSeen && result.toolCalls.length === 0) {
+        fail(new BridgeRunError('claude exited without a terminal result event', 502));
+        return;
+      }
+      finish(result);
     };
 
     const fail = (e: Error) => {
@@ -506,6 +578,11 @@ export async function runClaude(
       stderrBuf += d;
       if (stderrBuf.length > 64_000) stderrBuf = stderrBuf.slice(-64_000);
     });
+    child.stderr.on('end', () => {
+      if (!useSupervisor) return;
+      workerStderrEnded = true;
+      maybeFinish();
+    });
 
     child.stdout.setEncoding('utf-8');
     child.stdout.on('data', (chunk: string) => {
@@ -527,44 +604,107 @@ export async function runClaude(
         if (line) handleLine(line);
       }
     });
+    child.stdout.on('end', () => {
+      if (!useSupervisor) return;
+      workerStdoutEnded = true;
+      maybeFinish();
+    });
+
+    if (useSupervisor) {
+      const control = child.stdio[3] as any;
+      if (!control) {
+        supervisorControlClosed = true;
+        fail(unresolvedResidency('identity_unproven'));
+      } else {
+        let controlBuf = '';
+        const controlLost = () => {
+          supervisorControlClosed = true;
+          if (!finalizationStarted) fail(unresolvedResidency('identity_lost'));
+        };
+        control.setEncoding('utf-8');
+        control.on('data', (chunk: string) => {
+          controlBuf += chunk;
+          let idx: number;
+          while ((idx = controlBuf.indexOf('\n')) >= 0) {
+            const line = controlBuf.slice(0, idx).trim();
+            controlBuf = controlBuf.slice(idx + 1);
+            if (!line) continue;
+            let message: Record<string, any>;
+            try {
+              message = JSON.parse(line);
+            } catch {
+              controlLost();
+              return;
+            }
+            switch (message.type) {
+              case 'sentinel_ready':
+                if (
+                  message.nonce !== supervisorNonce ||
+                  message.pid !== child.pid
+                ) {
+                  supervisorControlClosed = true;
+                  if (!finalizationStarted) fail(unresolvedResidency('identity_unproven'));
+                } else {
+                  supervisorReady = true;
+                }
+                break;
+              case 'worker_spawned':
+                supervisorWorkerPid = typeof message.pid === 'number' ? message.pid : null;
+                workerSpawned = supervisorWorkerPid !== null;
+                if (!workerSpawned) fail(new BridgeRunError('claude supervisor did not report a worker PID', 502));
+                break;
+              case 'worker_stdin_error':
+                fail(new BridgeRunError(`failed to write prompt to claude stdin: ${String(message.message ?? 'worker stdin failed')}`, 502));
+                break;
+              case 'supervisor_stdin_error':
+                fail(new BridgeRunError(`failed to write prompt to claude stdin: ${String(message.message ?? 'supervisor stdin failed')}`, 502));
+                break;
+              case 'worker_error':
+                fail(new BridgeRunError(`failed to spawn ${cfg.claude.path}: ${String(message.message ?? 'worker spawn failed')}`, 502));
+                break;
+              case 'worker_exit':
+                observeWorkerExit(
+                  typeof message.code === 'number' ? message.code : null,
+                  message.signal ?? null,
+                );
+                break;
+              case 'worker_close':
+                workerCloseSeen = true;
+                maybeFinish();
+                break;
+              default:
+                break;
+            }
+          }
+        });
+        control.on('error', controlLost);
+        control.on('end', controlLost);
+        control.on('close', controlLost);
+      }
+    }
+
+    child.on('exit', (code, signal) => {
+      if (!useSupervisor) observeWorkerExit(code, signal);
+    });
 
     child.on('close', (code, signal) => {
       resolveChildClose();
-
-      // Assistant stdout can contain arbitrary model text. Only stderr is a
-      // trusted natural-exit auth signal; residual stdout is not.
-      if (signal === null && code !== 0 && looksLikeAuthFailure(stderrBuf)) {
-        naturalExitError = new AuthError(
-          `claude rejected the subscription OAuth token (exit ${code}). ${firstLine(stderrBuf)}`,
-          RENEW_HINT,
-        );
-      } else if (code !== 0 && signal === null) {
-        // A real nonzero exit is terminal even when Claude emitted partial text
-        // or tool_use before it exited. Only a signal caused by our bounded
-        // teardown is allowed to preserve an already captured result.
-        naturalExitError = new BridgeRunError(
-          `claude exited ${code}: ${firstLine(stderrBuf) || 'no output'}`,
-          502,
-        );
-      }
-
-      if (finalizationStarted) return;
-      if (naturalExitError) {
-        fail(naturalExitError);
+      if (useSupervisor) {
+        supervisorClosed = true;
+        if (!finalizationStarted) fail(unresolvedResidency('identity_lost'));
         return;
       }
-      if (!terminalResultSeen) {
-        fail(new BridgeRunError('claude exited without a terminal result event', 502));
-        return;
-      }
-      finish(result);
+      workerCloseSeen = true;
+      // Injectable children in unit tests may only emit close; real Node
+      // children emit exit first, but close still carries the same lifecycle.
+      if (!workerExitSeen) observeWorkerExit(code, signal);
+      maybeFinish();
     });
 
     function handleLine(line: string): void {
-      // Once we have settled (typically on a captured tool_use), stop parsing.
-      // Without this, the dummy MCP server's placeholder response comes back,
-      // the model summarises it, and that text leaks into the already-resolved
-      // result — and, when streaming, gets written after res.end().
+      // Once finalization begins, stop parsing. Successful tool calls remain
+      // buffered until quota evidence, worker exit/close, and output drain are
+      // all proven; failure paths must not mutate the already-rejected result.
       if (isSettled()) return;
 
       let evt: Record<string, any>;
@@ -632,9 +772,10 @@ export async function runClaude(
           }
           const content = evt.message?.content ?? [];
           const calls: CapturedToolCall[] = [];
+          let assistantText = '';
           for (const block of content) {
             if (block?.type === 'text' && typeof block.text === 'string') {
-              result.text += block.text;
+              assistantText += block.text;
             } else if (block?.type === 'tool_use') {
               let clientName: string | null;
               try {
@@ -649,25 +790,25 @@ export async function runClaude(
               }
               if (clientName) {
                 calls.push({
-                  id: String(block.id ?? `call_${calls.length}`),
+                  id: String(block.id ?? `call_${result.toolCalls.length + calls.length}`),
                   name: clientName,
                   argumentsJson: JSON.stringify(block.input ?? {}),
                 });
-              } else {
-                // A built-in tool. Should be impossible with --tools ToolSearch,
-                // except ToolSearch itself, which is Claude's own discovery step.
-                if (block.name !== 'ToolSearch') {
-                  log.warn('claude attempted a non-client tool — ignoring', { tool: block.name });
-                }
+              } else if (block.name !== 'ToolSearch') {
+                fail(new BridgeRunError(`claude emitted forbidden native tool "${String(block.name ?? '')}"`, 502));
+                return;
               }
             }
           }
           if (calls.length > 0) {
+            // Tool output is exclusive: never release buffered assistant text
+            // alongside client-owned tool calls, and never replace prior calls.
             result.kind = 'tool_calls';
-            result.toolCalls = calls;
-            // Stop here: the client owns execution.
-            finish(result);
+            result.text = '';
+            result.toolCalls.push(...calls);
+            return;
           }
+          if (result.kind !== 'tool_calls') result.text += assistantText;
           return;
         }
 
@@ -726,9 +867,11 @@ export async function runClaude(
           if (result.resolvedModel && result.contextWindows[result.resolvedModel]) {
             result.contextWindow = result.contextWindows[result.resolvedModel];
           }
-          if (typeof evt.result === 'string' && !result.text) result.text = evt.result;
+          if (result.kind !== 'tool_calls' && typeof evt.result === 'string' && !result.text) {
+            result.text = evt.result;
+          }
 
-          finish(result, true);
+          maybeFinish();
           return;
         }
 

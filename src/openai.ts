@@ -137,7 +137,7 @@ export function buildCompletion(cfg: BridgeConfig, model: string, r: RunResult) 
         index: 0,
         message: {
           role: 'assistant',
-          content: isTools ? (r.text || null) : r.text,
+          content: isTools ? null : r.text,
           ...(isTools ? { tool_calls: toolCallsPayload(r.toolCalls) } : {}),
         },
         finish_reason: isTools ? 'tool_calls' : 'stop',

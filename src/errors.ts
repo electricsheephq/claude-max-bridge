@@ -7,9 +7,20 @@ export interface RateLimitEvidence {
   isUsingOverage?: boolean;
 }
 
+export type UnresolvedResidencyReason =
+  | 'identity_unproven'
+  | 'identity_lost'
+  | 'group_survived';
+
+export interface UnresolvedResidencyEvidence {
+  readonly kind: 'unresolved_residency';
+  readonly reason: UnresolvedResidencyReason;
+}
+
 export interface BridgeRunErrorOptions {
   rateLimit?: RateLimitEvidence;
   isUsingOverage?: boolean;
+  residency?: UnresolvedResidencyEvidence;
 }
 
 export class BridgeRunError extends Error {
@@ -19,6 +30,8 @@ export class BridgeRunError extends Error {
   readonly rateLimit: RateLimitEvidence | null;
   /** Stable billing-lane signal; null means Claude did not provide one. */
   readonly isUsingOverage: boolean | null;
+  /** Sanitized proof that worker teardown could not establish residency clearance. */
+  readonly residency: UnresolvedResidencyEvidence | null;
 
   constructor(message: string, status: number, hint?: string, options: BridgeRunErrorOptions = {}) {
     super(message);
@@ -27,6 +40,7 @@ export class BridgeRunError extends Error {
     this.hint = hint;
     this.rateLimit = options.rateLimit ?? null;
     this.isUsingOverage = options.isUsingOverage ?? options.rateLimit?.isUsingOverage ?? null;
+    this.residency = options.residency ?? null;
   }
 }
 

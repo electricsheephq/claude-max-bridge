@@ -81,6 +81,10 @@ function successfulChildWithDelayedStdinError() {
       emit({ type: 'system', subtype: 'init', apiKeySource: 'none', tools: [], model: 'fake-model' });
       emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', isUsingOverage: false } });
       emit({ type: 'result', result: 'ok', is_error: false, usage: {} });
+      setImmediate(() => {
+        child.emit('exit', 0, null);
+        child.emit('close', 0, null);
+      });
     }),
     stdout,
     stderr: new PassThrough(),
@@ -306,6 +310,7 @@ test('process termination sends TERM then bounded KILL through the injectable se
     graceMs: 0,
     killWaitMs: 0,
     pollMs: 1,
+    identity: { sentinelPid: 321, isAlive: () => true },
     kill: (pid, signal) => {
       if (signal === 0) {
         if (!exists) {
@@ -330,6 +335,7 @@ test('process termination skips a delayed KILL after the group disappears', asyn
     graceMs: 0,
     killWaitMs: 0,
     pollMs: 1,
+    identity: { sentinelPid: 321, isAlive: () => true },
     kill: (_pid, signal) => {
       if (signal === 0) {
         if (!exists) {
@@ -354,6 +360,7 @@ test('process termination treats an unexpected group-probe errno as present', as
       graceMs: 0,
       killWaitMs: 0,
       pollMs: 1,
+      identity: { sentinelPid: 321, isAlive: () => true },
       kill: (_pid, signal) => {
         if (signal === 0) {
           const error = new Error('permission state unavailable') as NodeJS.ErrnoException;
@@ -365,10 +372,55 @@ test('process termination treats an unexpected group-probe errno as present', as
     }),
     (error: unknown) =>
       error instanceof BridgeRunError &&
-      error.status === 502 &&
-      /remained resident/.test(error.message),
+      error.status === 503 &&
+      error.residency?.reason === 'group_survived',
   );
   assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+});
+
+test('process termination refuses an unverified POSIX group without signalling it', async () => {
+  const signals: NodeJS.Signals[] = [];
+  await assert.rejects(
+    terminateProcessTree(321, {
+      platform: 'darwin',
+      graceMs: 0,
+      killWaitMs: 0,
+      pollMs: 1,
+      kill: (_pid, signal) => {
+        if (signal === 0) return;
+        signals.push(signal);
+      },
+    }),
+    (error: unknown) =>
+      error instanceof BridgeRunError &&
+      error.status === 503 &&
+      error.residency?.reason === 'identity_unproven',
+  );
+  assert.deepEqual(signals, []);
+});
+
+test('process termination never KILLs after sentinel identity is lost', async () => {
+  const signals: NodeJS.Signals[] = [];
+  let identityAlive = true;
+  await assert.rejects(
+    terminateProcessTree(321, {
+      platform: 'darwin',
+      graceMs: 0,
+      killWaitMs: 0,
+      pollMs: 1,
+      identity: { sentinelPid: 321, isAlive: () => identityAlive },
+      kill: (_pid, signal) => {
+        if (signal === 0) return;
+        signals.push(signal);
+        if (signal === 'SIGTERM') identityAlive = false;
+      },
+    }),
+    (error: unknown) =>
+      error instanceof BridgeRunError &&
+      error.status === 503 &&
+      error.residency?.reason === 'identity_lost',
+  );
+  assert.deepEqual(signals, ['SIGTERM']);
 });
 
 test('run cancellation transitions are idempotent', () => {

@@ -90,7 +90,15 @@ const health = {
 const requestGate = new ConcurrencyGate(cfg.limits.maxConcurrentRequests);
 const activeRunControllers = new Set<AbortController>();
 const activeRequestPromises = new Set<Promise<void>>();
+let admissionPoisoned = false;
+let admissionPoisonReason: 'worker_residency_unresolved' | null = null;
 let shuttingDown = false;
+
+function healthStatus(): 'ok' | 'degraded' | 'blocked' {
+  if (admissionPoisoned) return 'blocked';
+  if (health.lastErrorAt && (!health.lastOkAt || health.lastErrorAt > health.lastOkAt)) return 'degraded';
+  return 'ok';
+}
 
 /**
  * Constant-time comparison of the presented bearer token against the configured
@@ -305,6 +313,10 @@ function recordError(e: Error): void {
   if (e instanceof BridgeRunError) {
     if (e.rateLimit) health.lastRateLimit = e.rateLimit;
     if (e.isUsingOverage === true) health.overageSeen = true;
+    if (e.residency?.kind === 'unresolved_residency') {
+      admissionPoisoned = true;
+      admissionPoisonReason = 'worker_residency_unresolved';
+    }
   }
 }
 
@@ -313,7 +325,6 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && url === '/health') {
     json(res, 200, {
-      status: health.authFailures > 0 && !health.lastOkAt ? 'degraded' : 'ok',
       toolLoopOwner: cfg.toolLoop.owner,
       builtinTools: cfg.toolLoop.builtinTools,
       permissionMode: cfg.toolLoop.permissionMode,
@@ -322,6 +333,9 @@ const server = http.createServer((req, res) => {
       tokenFileConfigured: Boolean(cfg.auth.tokenFile),
       authRequired: cfg.server.authToken !== false,
       ...health,
+      status: healthStatus(),
+      admission: admissionPoisoned ? 'blocked' : 'open',
+      blockedReason: admissionPoisonReason,
       maxConcurrentRequests: requestGate.limit,
       activeRequests: requestGate.active,
       concurrencyRejections: requestGate.rejected,
@@ -358,6 +372,10 @@ const server = http.createServer((req, res) => {
       json(res, 503, errorBody('bridge is shutting down', 'bridge_error'));
       return;
     }
+    if (admissionPoisoned) {
+      json(res, 503, errorBody('bridge admission is blocked until restart', 'bridge_error'));
+      return;
+    }
     const ticket = requestGate.tryAcquire();
     if (!ticket) {
       health.concurrencyRejections = requestGate.rejected;
@@ -373,6 +391,7 @@ const server = http.createServer((req, res) => {
     const controller = new AbortController();
     activeRunControllers.add(controller);
     let requestDone = false;
+    let retainAdmission = false;
     const abortDisconnected = () => {
       if (requestDone || res.writableEnded || controller.signal.aborted) return;
       controller.abort(new BridgeRunError('client disconnected', 499));
@@ -384,6 +403,9 @@ const server = http.createServer((req, res) => {
     requestPromise = handleChatCompletions(req, res, controller.signal)
       .catch((e: Error) => {
         recordError(e);
+        if (e instanceof BridgeRunError && e.residency?.kind === 'unresolved_residency') {
+          retainAdmission = true;
+        }
         if (controller.signal.aborted) {
           if (!res.writableEnded) {
             try {
@@ -421,7 +443,7 @@ const server = http.createServer((req, res) => {
         req.removeListener('aborted', abortDisconnected);
         res.removeListener('close', abortDisconnected);
         activeRunControllers.delete(controller);
-        ticket.release();
+        if (!retainAdmission) ticket.release();
         activeRequestPromises.delete(requestPromise);
       });
     activeRequestPromises.add(requestPromise);
