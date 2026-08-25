@@ -21,7 +21,7 @@ function configWith(maxConcurrentRequests?: unknown): Record<string, unknown> {
       injectDiscoveryHint: false,
       injectToolNames: false,
     },
-    systemPrompt: { mode: 'append', warnOverChars: 100, detectOverage: false, overagePatterns: [] },
+    systemPrompt: { mode: 'append', warnOverChars: 100 },
     workspace: { cwd: '/tmp/workspace' },
     session: { mode: 'stateless' },
     models: { default: 'claude-sonnet-5' },
@@ -54,5 +54,6 @@ test('config defaults maxConcurrentRequests to the Hermes-compatible bound', () 
 test('config validates maxConcurrentRequests', () => {
   assert.equal(loadTemporary(3).limits.maxConcurrentRequests, 3);
   assert.throws(() => loadTemporary(0), /maxConcurrentRequests/);
+  assert.throws(() => loadTemporary(1), /maxConcurrentRequests/);
   assert.throws(() => loadTemporary(1.5), /maxConcurrentRequests/);
 });

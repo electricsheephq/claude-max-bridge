@@ -6,7 +6,7 @@ import { setLogLevel, log } from './logger.js';
 import { verifyAuthAtStartup, AuthError } from './auth.js';
 import { buildToolMapping } from './toolmap.js';
 import { buildDiscoveryHint } from './hint.js';
-import { runClaude, BridgeRunError, type RunResult } from './run.js';
+import { runClaude, BridgeRunError, type RateLimitInfo, type RunResult } from './run.js';
 import { ConcurrencyGate } from './concurrency.js';
 import {
   flattenMessages,
@@ -79,7 +79,7 @@ const health = {
   lastContextWindow: null as number | null,
   lastContextWindows: {} as Record<string, number>,
   lastModelRefusalFallback: false,
-  lastRateLimit: null as unknown,
+  lastRateLimit: null as RateLimitInfo | null,
   overageSeen: false,
   requests: 0,
   authFailures: 0,
@@ -299,11 +299,12 @@ function recordError(e: Error): void {
   health.lastError = e.message;
   health.lastErrorAt = new Date().toISOString();
   if (e instanceof AuthError) health.authFailures += 1;
-  // Rejected overage/quota evidence has no successful RunResult to feed the
-  // normal health update path. Preserve the conservative signal for operators
-  // without treating generic 429 admission failures as overage.
-  if (e instanceof BridgeRunError && e.status === 429 && /isUsingOverage=true/i.test(e.message)) {
-    health.overageSeen = true;
+  // Rejected quota evidence has no successful RunResult to feed the normal
+  // health update path. Preserve only the structured payload and billing flag;
+  // message text is not a reliable overage signal.
+  if (e instanceof BridgeRunError) {
+    if (e.rateLimit) health.lastRateLimit = e.rateLimit;
+    if (e.isUsingOverage === true) health.overageSeen = true;
   }
 }
 
@@ -373,9 +374,8 @@ const server = http.createServer((req, res) => {
     activeRunControllers.add(controller);
     let requestDone = false;
     const abortDisconnected = () => {
-      if (!requestDone && !controller.signal.aborted) {
-        controller.abort(new BridgeRunError('client disconnected', 499));
-      }
+      if (requestDone || res.writableEnded || controller.signal.aborted) return;
+      controller.abort(new BridgeRunError('client disconnected', 499));
     };
     req.once('aborted', abortDisconnected);
     res.once('close', abortDisconnected);

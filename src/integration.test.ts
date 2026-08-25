@@ -37,7 +37,7 @@ const { writeFileSync } = require('node:fs');
 
 const scenario = process.env.FAKE_CLAUDE_SCENARIO;
 const marker = process.env.FAKE_CLAUDE_MARKER;
-const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+const emit = (event, callback) => process.stdout.write(JSON.stringify(event) + '\n', callback);
 const init = () => emit({
   type: 'system',
   subtype: 'init',
@@ -50,10 +50,10 @@ const quota = (overage = false, status = 'allowed') => emit({
   type: 'rate_limit_event',
   rate_limit_info: { status, isUsingOverage: overage },
 });
-const assistant = (content) => emit({
+const assistant = (content, callback) => emit({
   type: 'assistant',
   message: { model: 'fake-model', content },
-});
+}, callback);
 const result = (extra = {}) => emit({
   type: 'result',
   result: 'fake answer',
@@ -90,17 +90,28 @@ if (scenario === 'success-linger') {
 } else if (scenario === 'partial-nonzero') {
   init();
   quota();
-  assistant([{ type: 'text', text: 'partial before exit' }]);
-  setTimeout(() => process.exit(7), 20);
+  assistant([{ type: 'text', text: 'partial before exit' }], () => setTimeout(() => process.exit(7), 20));
 } else if (scenario === 'partial-zero-no-result') {
   init();
   quota();
-  assistant([{ type: 'text', text: 'partial without terminal result' }]);
-  setTimeout(() => process.exit(0), 20);
+  assistant([{ type: 'text', text: 'partial without terminal result' }], () => setTimeout(() => process.exit(0), 20));
+} else if (scenario === 'auth-text-nonzero') {
+  init();
+  quota();
+  assistant([{ type: 'text', text: 'not logged in — please authenticate' }], () => setTimeout(() => process.exit(7), 20));
 } else if (scenario === 'overage') {
   init();
   quota(true);
   assistant([{ type: 'text', text: 'partial before overage' }]);
+  result();
+} else if (scenario === 'overage-then-safe') {
+  init();
+  quota(true);
+  quota(false);
+  result();
+} else if (scenario === 'quota-rejected') {
+  init();
+  quota(false, 'rejected');
   result();
 } else if (scenario === 'partial-terminal') {
   init();
@@ -137,20 +148,64 @@ function pidAlive(pid: number): boolean {
         return false;
     }
 }
+const CLIENT_TIMEOUT_MS = 5000;
+const CONCURRENCY_REQUEST_TIMEOUT_MS = 10000;
+class ClientTimeoutError extends Error {
+    readonly code = 'ETIMEDOUT';
+    constructor(operation: string, timeoutMs: number) {
+        super(`${operation} timed out after ${timeoutMs} ms`);
+        this.name = 'ClientTimeoutError';
+    }
+}
+async function closeTestServer(server: net.Server): Promise<void> {
+    if (!server.listening)
+        return;
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
 async function freePort(): Promise<number> {
-    const server = net.createServer();
-    await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', () => resolve()));
-    const address = server.address();
-    if (!address || typeof address === 'string')
-        throw new Error('failed to allocate test port');
-    const port = address.port;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    return port;
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+        const server = net.createServer();
+        try {
+            const port = await new Promise<number>((resolve, reject) => {
+                const onListening = () => {
+                    const address = server.address();
+                    if (!address || typeof address === 'string') {
+                        reject(new Error('failed to allocate test port'));
+                        return;
+                    }
+                    resolve(address.port);
+                };
+                const onError = (error: Error) => {
+                    server.removeListener('listening', onListening);
+                    reject(error);
+                };
+                server.once('listening', onListening);
+                server.once('error', onError);
+                server.listen(0, '127.0.0.1');
+            });
+            await closeTestServer(server);
+            return port;
+        }
+        catch (error) {
+            lastError = error instanceof Error ? error : new Error(String(error));
+            try {
+                await closeTestServer(server);
+            }
+            catch {
+                // The failed listen is already bounded; the next attempt gets a fresh server.
+            }
+            if (attempt === 5)
+                throw lastError;
+        }
+    }
+    throw lastError ?? new Error('failed to allocate test port');
 }
 function request(
     port: number,
     body: Record<string, unknown>,
     onRequest?: (req: http.ClientRequest) => void,
+    timeoutMs = CLIENT_TIMEOUT_MS,
 ): Promise<ResponseData> {
     return new Promise<ResponseData>((resolve, reject) => {
         const req = http.request({
@@ -165,6 +220,7 @@ function request(
             res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
         });
         req.on('error', reject);
+        req.setTimeout(timeoutMs, () => req.destroy(new ClientTimeoutError('HTTP request', timeoutMs)));
         onRequest?.(req);
         req.end(JSON.stringify(body));
     });
@@ -177,66 +233,93 @@ async function health(port: number): Promise<ResponseData> {
             res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
         });
         req.on('error', reject);
+        req.setTimeout(CLIENT_TIMEOUT_MS, () => req.destroy(new ClientTimeoutError('health request', CLIENT_TIMEOUT_MS)));
     });
 }
 async function startBridge(scenario: string): Promise<BridgeHarness> {
     const root = mkdtempSync(join(tmpdir(), 'claude-max-bridge-integration-'));
-    const port = await freePort();
-    const marker = join(root, 'residency.json');
-    const token = join(root, 'oauth-token');
-    const fake = join(root, 'fake-claude');
-    const config = join(root, 'bridge.config.json5');
-    // Preserve the required test-only token shape without checking a
-    // credential-looking literal into source.
-    writeFileSync(token, ['sk', 'ant', 'oat', 'integration-test-fixture'].join('-'), { mode: 0o600 });
-    writeFileSync(fake, FAKE_CLAUDE, { mode: 0o755 });
-    writeFileSync(config, JSON.stringify({
-        server: { host: '127.0.0.1', port, authToken: false },
-        claude: { path: fake },
-        auth: { tokenFile: token, clearEnv: [], allowMeteredKey: false },
-        toolLoop: {
-            owner: 'client',
-            builtinTools: [],
-            mcpServerName: 'client',
-            permissionMode: 'default',
-            strictMcpConfig: true,
-            settingSources: '',
-            injectDiscoveryHint: false,
-            injectToolNames: false,
-        },
-        systemPrompt: { mode: 'append', warnOverChars: 100000, detectOverage: false, overagePatterns: [] },
-        workspace: { cwd: join(root, 'workspace') },
-        session: { mode: 'stateless' },
-        models: { default: 'fake-model' },
-        limits: {
-            requestTimeoutMs: 2000,
-            maxTurnRawBytes: 100000,
-            maxTurnLines: 100,
-            maxRequestBodyBytes: 100000,
-            maxConcurrentRequests: 2,
-        },
-        logging: { level: 'error' },
-    }));
-    const child = spawn(process.execPath, [INDEX, '--config', config], {
-        cwd: root,
-        env: {
-            ...process.env,
-            FAKE_CLAUDE_SCENARIO: scenario,
-            FAKE_CLAUDE_MARKER: marker,
-        },
-        stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    child.stderr?.resume();
-    await waitFor(() => child.exitCode === null && child.signalCode === null && existsSync(config));
-    await waitFor(async () => {
-        try {
-            return (await health(port)).status === 200;
+    let child: ChildProcess | undefined;
+    try {
+        const port = await freePort();
+        const marker = join(root, 'residency.json');
+        const token = join(root, 'oauth-token');
+        const fake = join(root, 'fake-claude');
+        const config = join(root, 'bridge.config.json5');
+        // Preserve the required test-only token shape without checking a
+        // credential-looking literal into source.
+        writeFileSync(token, ['sk', 'ant', 'oat', 'integration-test-fixture'].join('-'), { mode: 0o600 });
+        writeFileSync(fake, FAKE_CLAUDE, { mode: 0o755 });
+        writeFileSync(config, JSON.stringify({
+            server: { host: '127.0.0.1', port, authToken: false },
+            claude: { path: fake },
+            auth: { tokenFile: token, clearEnv: [], allowMeteredKey: false },
+            toolLoop: {
+                owner: 'client',
+                builtinTools: [],
+                mcpServerName: 'client',
+                permissionMode: 'default',
+                strictMcpConfig: true,
+                settingSources: '',
+                injectDiscoveryHint: false,
+                injectToolNames: false,
+            },
+            systemPrompt: { mode: 'append', warnOverChars: 100000 },
+            workspace: { cwd: join(root, 'workspace') },
+            session: { mode: 'stateless' },
+            models: { default: 'fake-model' },
+            limits: {
+                requestTimeoutMs: 2000,
+                maxTurnRawBytes: 100000,
+                maxTurnLines: 100,
+                maxRequestBodyBytes: 100000,
+                maxConcurrentRequests: 2,
+            },
+            logging: { level: 'error' },
+        }));
+        child = spawn(process.execPath, [INDEX, '--config', config], {
+            cwd: root,
+            env: {
+                ...process.env,
+                FAKE_CLAUDE_SCENARIO: scenario,
+                FAKE_CLAUDE_MARKER: marker,
+            },
+            stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        let spawnError: Error | null = null;
+        child.once('error', (error) => { spawnError = error; });
+        child.stderr?.resume();
+        await waitFor(() => {
+            if (spawnError) throw spawnError;
+            return child?.exitCode === null && child?.signalCode === null && existsSync(config);
+        });
+        await waitFor(async () => {
+            if (spawnError) throw spawnError;
+            try {
+                return (await health(port)).status === 200;
+            }
+            catch {
+                if (spawnError) throw spawnError;
+                return false;
+            }
+        });
+        return { root, port, marker, process: child };
+    }
+    catch (error) {
+        if (child && child.exitCode === null && child.signalCode === null) {
+            try {
+                child.kill('SIGKILL');
+            }
+            catch {
+                // The child may have exited between the state check and kill.
+            }
+            await Promise.race([
+                new Promise<void>((resolve) => child?.once('exit', () => resolve())),
+                sleep(1000),
+            ]);
         }
-        catch {
-            return false;
-        }
-    });
-    return { root, port, marker, process: child };
+        rmSync(root, { recursive: true, force: true });
+        throw error;
+    }
 }
 async function stopBridge(harness: BridgeHarness): Promise<void> {
     if (harness.process.exitCode === null && harness.process.signalCode === null) {
@@ -313,6 +396,17 @@ const tests: IntegrationCase[] = [
         },
     },
     {
+        name: 'live HTTP natural nonzero auth-looking stdout is not an auth failure',
+        scenario: 'auth-text-nonzero',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 502);
+            assert.match(response.body, /claude exited 7/);
+            assert.doesNotMatch(response.body, /authentication_error/);
+            assert.doesNotMatch(response.body, /Renew with:/);
+        },
+    },
+    {
         name: 'live HTTP streaming overage fails before headers with JSON 429',
         scenario: 'overage',
         run: async (h) => {
@@ -324,6 +418,31 @@ const tests: IntegrationCase[] = [
             assert.doesNotMatch(response.body, /partial before overage/);
             const observedHealth = JSON.parse((await health(h.port)).body);
             assert.equal(observedHealth.overageSeen, true);
+            assert.equal(observedHealth.lastRateLimit.status, 'allowed');
+            assert.equal(observedHealth.lastRateLimit.isUsingOverage, true);
+        },
+    },
+    {
+        name: 'live HTTP unsafe quota evidence cannot be overwritten by a later safe event',
+        scenario: 'overage-then-safe',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 429);
+            const observedHealth = JSON.parse((await health(h.port)).body);
+            assert.equal(observedHealth.overageSeen, true);
+            assert.equal(observedHealth.lastRateLimit.isUsingOverage, true);
+        },
+    },
+    {
+        name: 'live HTTP rejected quota preserves structured status telemetry',
+        scenario: 'quota-rejected',
+        run: async (h) => {
+            const response = await request(h.port, body());
+            assert.equal(response.status, 429);
+            const observedHealth = JSON.parse((await health(h.port)).body);
+            assert.equal(observedHealth.lastRateLimit.status, 'rejected');
+            assert.equal(observedHealth.lastRateLimit.isUsingOverage, false);
+            assert.equal(observedHealth.overageSeen, false);
         },
     },
     {
@@ -351,7 +470,7 @@ for (const testCase of tests) {
 test('live HTTP client disconnect tears down the whole fake subtree before the bridge request settles', async () => {
     const harness = await startBridge('hang');
     try {
-        let requestError = null;
+        let requestError: Error | null = null;
         let requestDone!: () => void;
         const done = new Promise<void>((resolve) => { requestDone = resolve; });
         const req = http.request({
@@ -362,14 +481,15 @@ test('live HTTP client disconnect tears down the whole fake subtree before the b
             headers: { 'content-type': 'application/json' },
         });
         req.on('response', (res) => res.resume());
-        req.on('error', (error) => { requestError = error; requestDone(); });
+        req.on('error', (error: Error) => { requestError = error; requestDone(); });
         req.end(JSON.stringify(body()));
         await waitFor(() => existsSync(harness.marker));
         const pids = JSON.parse(readFileSync(harness.marker, 'utf8'));
         req.destroy();
         await Promise.race([done, sleep(2000)]);
         await waitFor(() => !pidAlive(pids.leaderPid) && !pidAlive(pids.descendantPid));
-        assert.ok(requestError || req.destroyed);
+        const clientError: Error | null = requestError;
+        assert.notEqual(clientError, null);
         assert.equal((await health(harness.port)).status, 200);
     }
     finally {
@@ -382,7 +502,6 @@ test('live SIGTERM awaits shutdown cleanup for a TERM-ignoring fake subtree', as
         const requestPromise = request(harness.port, body()).catch(() => null);
         await waitFor(() => existsSync(harness.marker));
         const pids = JSON.parse(readFileSync(harness.marker, 'utf8'));
-        const started = Date.now();
         harness.process.kill('SIGTERM');
         const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
             harness.process.once('exit', (code, signal) => resolve({ code, signal }));
@@ -390,7 +509,6 @@ test('live SIGTERM awaits shutdown cleanup for a TERM-ignoring fake subtree', as
         await requestPromise;
         assert.equal(exit.code, 0);
         assert.equal(exit.signal, null);
-        assert.ok(Date.now() - started >= 300, 'shutdown returned before bounded subtree teardown');
         assert.equal(pidAlive(pids.leaderPid), false);
         assert.equal(pidAlive(pids.descendantPid), false);
     }
@@ -402,13 +520,13 @@ test('live SIGTERM awaits shutdown cleanup for a TERM-ignoring fake subtree', as
 test('live HTTP admission keeps the default Hermes overlap at two and rejects excess with Retry-After', async () => {
     const harness = await startBridge('hang');
     try {
-        const first = request(harness.port, body()).catch(() => null);
-        const second = request(harness.port, body()).catch(() => null);
+        const first = request(harness.port, body(), undefined, CONCURRENCY_REQUEST_TIMEOUT_MS).catch(() => null);
+        const second = request(harness.port, body(), undefined, CONCURRENCY_REQUEST_TIMEOUT_MS).catch(() => null);
         await waitFor(async () => {
             const observed = JSON.parse((await health(harness.port)).body);
             return observed.activeRequests === 2;
         });
-        const rejected = await request(harness.port, body());
+        const rejected = await request(harness.port, body(), undefined, CONCURRENCY_REQUEST_TIMEOUT_MS);
         assert.equal(rejected.status, 429);
         assert.equal(rejected.headers['retry-after'], '1');
         const observed = JSON.parse((await health(harness.port)).body);

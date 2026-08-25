@@ -25,8 +25,6 @@ export interface BridgeConfig {
   systemPrompt: {
     mode: 'append' | 'replace';
     warnOverChars: number;
-    detectOverage: boolean;
-    overagePatterns: string[];
   };
   workspace: { cwd: string };
   session: { mode: 'stateless' };

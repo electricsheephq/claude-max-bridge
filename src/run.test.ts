@@ -1,9 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   contextWindowsFromEvent,
+  rateLimitEvidenceError,
   RunCancellation,
+  runClaude,
+  type RunDeps,
   subscriptionEvidenceError,
   terminalResultError,
   terminateProcessTree,
@@ -11,6 +19,111 @@ import {
   type RunResult,
 } from './run.js';
 import { BridgeRunError } from './errors.js';
+import type { BridgeConfig } from './config.js';
+
+class EarlyCloseStdin extends Writable {
+  override _write(
+    _chunk: any,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    const error = new Error('stdin closed early') as NodeJS.ErrnoException;
+    error.code = 'EPIPE';
+    callback(error);
+  }
+}
+
+class DelayedErrorStdin extends Writable {
+  private wrote = false;
+
+  constructor(private readonly onWrite: () => void) {
+    super();
+  }
+
+  override _write(
+    _chunk: any,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    callback(null);
+    if (this.wrote) return;
+    this.wrote = true;
+    this.onWrite();
+    setTimeout(() => {
+      const error = new Error('late stdin error') as NodeJS.ErrnoException;
+      error.code = 'EPIPE';
+      this.emit('error', error);
+    }, 200);
+  }
+}
+
+function earlyClosingChild() {
+  const child = new EventEmitter() as any;
+  Object.assign(child, {
+    stdin: new EarlyCloseStdin(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    pid: undefined,
+  });
+  child.kill = () => {
+    child.emit('close', null, 'SIGKILL');
+    return true;
+  };
+  return child;
+}
+
+function successfulChildWithDelayedStdinError() {
+  const child = new EventEmitter() as any;
+  const stdout = new PassThrough();
+  const emit = (event: Record<string, unknown>) => stdout.write(`${JSON.stringify(event)}\n`);
+  Object.assign(child, {
+    stdin: new DelayedErrorStdin(() => {
+      emit({ type: 'system', subtype: 'init', apiKeySource: 'none', tools: [], model: 'fake-model' });
+      emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', isUsingOverage: false } });
+      emit({ type: 'result', result: 'ok', is_error: false, usage: {} });
+    }),
+    stdout,
+    stderr: new PassThrough(),
+    pid: undefined,
+  });
+  child.kill = () => {
+    child.emit('close', null, 'SIGKILL');
+    return true;
+  };
+  return child;
+}
+
+function testConfig(root: string): BridgeConfig {
+  const tokenFile = join(root, 'oauth-token');
+  writeFileSync(tokenFile, 'sk-ant-oat-stdin-test', { mode: 0o600 });
+  return {
+    server: { host: '127.0.0.1', port: 0, authToken: false },
+    claude: { path: '/fake/claude' },
+    auth: { tokenFile, clearEnv: [], allowMeteredKey: false },
+    toolLoop: {
+      owner: 'client',
+      builtinTools: [],
+      mcpServerName: 'client',
+      permissionMode: 'default',
+      strictMcpConfig: true,
+      settingSources: '',
+      injectDiscoveryHint: false,
+      injectToolNames: false,
+    },
+    systemPrompt: { mode: 'append', warnOverChars: 1000 },
+    workspace: { cwd: join(root, 'workspace') },
+    session: { mode: 'stateless' },
+    models: { default: 'fake-model' },
+    limits: {
+      requestTimeoutMs: 1000,
+      maxTurnRawBytes: 10000,
+      maxTurnLines: 100,
+      maxRequestBodyBytes: 10000,
+      maxConcurrentRequests: 2,
+    },
+    logging: { level: 'error' },
+  };
+}
 
 function result(): RunResult {
   return {
@@ -38,6 +151,54 @@ test('subscription evidence accepts only explicit included quota', () => {
   assert.equal(subscriptionEvidenceError(warning), null);
 });
 
+test('early child stdin close is converted to a bounded 502', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-max-bridge-stdin-test-'));
+  const child = earlyClosingChild();
+  const deps: RunDeps = { spawn: (() => child) as RunDeps['spawn'] };
+  try {
+    await assert.rejects(
+      runClaude(
+        testConfig(root),
+        {
+          model: 'fake-model',
+          prompt: 'hello',
+          tools: [],
+          reverseToolMap: Object.create(null),
+        },
+        deps,
+      ),
+      (error: unknown) =>
+        error instanceof BridgeRunError &&
+        error.status === 502 &&
+        /failed to write prompt to claude stdin/.test(error.message),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('late child stdin errors stay handled after run settlement', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'claude-max-bridge-late-stdin-test-'));
+  const child = successfulChildWithDelayedStdinError();
+  const deps: RunDeps = { spawn: (() => child) as RunDeps['spawn'] };
+  try {
+    const observed = await runClaude(
+      testConfig(root),
+      {
+        model: 'fake-model',
+        prompt: 'hello',
+        tools: [],
+        reverseToolMap: Object.create(null),
+      },
+      deps,
+    );
+    assert.equal(observed.text, 'ok');
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('subscription evidence rejects missing or unsafe signals', () => {
   const cases: RunResult[] = [];
   for (const mutate of [
@@ -53,6 +214,27 @@ test('subscription evidence rejects missing or unsafe signals', () => {
     cases.push(r);
   }
   for (const r of cases) assert.notEqual(subscriptionEvidenceError(r), null);
+});
+
+test('rejected rate-limit evidence is attached as structured error data', () => {
+  const rejected = result();
+  rejected.rateLimit = {
+    status: 'rejected',
+    isUsingOverage: true,
+    overageStatus: 'rejected',
+  };
+  const error = subscriptionEvidenceError(rejected);
+  assert.ok(error instanceof BridgeRunError);
+  assert.deepEqual((error as BridgeRunError).rateLimit, rejected.rateLimit);
+  assert.equal((error as BridgeRunError).isUsingOverage, true);
+});
+
+test('each unsafe rate-limit event is independently terminal', () => {
+  const unsafe = rateLimitEvidenceError({ status: 'allowed', isUsingOverage: true });
+  assert.ok(unsafe instanceof BridgeRunError);
+  assert.equal(unsafe.status, 429);
+  assert.equal(unsafe.isUsingOverage, true);
+  assert.equal(rateLimitEvidenceError({ status: 'allowed', isUsingOverage: false }), null);
 });
 
 test('context window extraction supports observed result shape', () => {
@@ -162,6 +344,31 @@ test('process termination skips a delayed KILL after the group disappears', asyn
     },
   });
   assert.deepEqual(signals, ['SIGTERM']);
+});
+
+test('process termination treats an unexpected group-probe errno as present', async () => {
+  const signals: NodeJS.Signals[] = [];
+  await assert.rejects(
+    terminateProcessTree(321, {
+      platform: 'darwin',
+      graceMs: 0,
+      killWaitMs: 0,
+      pollMs: 1,
+      kill: (_pid, signal) => {
+        if (signal === 0) {
+          const error = new Error('permission state unavailable') as NodeJS.ErrnoException;
+          error.code = 'EIO';
+          throw error;
+        }
+        signals.push(signal);
+      },
+    }),
+    (error: unknown) =>
+      error instanceof BridgeRunError &&
+      error.status === 502 &&
+      /remained resident/.test(error.message),
+  );
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
 });
 
 test('run cancellation transitions are idempotent', () => {

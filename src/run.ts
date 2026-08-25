@@ -10,7 +10,7 @@ import { buildArgs } from './args.js';
 import { readToken, buildChildEnv, looksLikeAuthFailure, AuthError, RENEW_HINT } from './auth.js';
 import { toClientToolName, type ExposedTool } from './toolmap.js';
 import { log } from './logger.js';
-import { BridgeRunError } from './errors.js';
+import { BridgeRunError, type RateLimitEvidence } from './errors.js';
 
 export { BridgeRunError } from './errors.js';
 
@@ -52,14 +52,7 @@ export interface RunResult {
  *   isUsingOverage=false  -> the call came out of the included subscription quota
  *   status!=="allowed"    -> quota exhausted; the client should fail over
  */
-export interface RateLimitInfo {
-  status?: string;
-  resetsAt?: number;
-  rateLimitType?: string;
-  overageStatus?: string;
-  overageDisabledReason?: string;
-  isUsingOverage?: boolean;
-}
+export type RateLimitInfo = RateLimitEvidence;
 
 export type CancellationState = 'running' | 'aborting' | 'settled';
 
@@ -111,8 +104,13 @@ function groupExists(target: number, kill: (pid: number, signal: NodeJS.Signals 
     // still unsafe to treat that as gone and risk a later PID/group reuse.
     if (code === 'EPERM') return true;
     if (code === 'ESRCH') return false;
-    log.debug('process-group existence probe failed', { target, error: (e as Error).message });
-    return false;
+    log.debug('process-group existence probe failed; treating group as present', {
+      target,
+      error: (e as Error).message,
+    });
+    // Unknown probe failures are not proof that the group is gone. Keep the
+    // conservative TERM/KILL path rather than risking skipped descendant cleanup.
+    return true;
   }
 }
 
@@ -175,7 +173,12 @@ export async function terminateProcessTree(pid: number, deps: ProcessKillDeps = 
     }
   }
 
-  await waitForGroupGone(target, kill, killWaitMs, pollMs);
+  if (!(await waitForGroupGone(target, kill, killWaitMs, pollMs))) {
+    throw new BridgeRunError(
+      `claude process group ${target} remained resident after bounded TERM/KILL teardown`,
+      502,
+    );
+  }
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -223,19 +226,27 @@ export function subscriptionEvidenceError(r: RunResult): BridgeRunError | null {
       502,
     );
   }
-  if (r.rateLimit.status !== 'allowed' && r.rateLimit.status !== 'allowed_warning') {
+  return rateLimitEvidenceError(r.rateLimit);
+}
+
+/** Validate one quota event so an unsafe event cannot be erased by a later event. */
+export function rateLimitEvidenceError(rateLimit: RateLimitInfo): BridgeRunError | null {
+  if (rateLimit.status !== 'allowed' && rateLimit.status !== 'allowed_warning') {
     return new BridgeRunError(
-      `subscription quota is not allowed (status=${r.rateLimit.status ?? 'missing'})`,
+      `subscription quota is not allowed (status=${rateLimit.status ?? 'missing'})`,
       429,
       'The client may select an explicitly configured fallback provider until the quota resets.',
+      { rateLimit },
     );
   }
-  if (r.rateLimit.isUsingOverage !== false) {
+  if (rateLimit.isUsingOverage !== false) {
     return new BridgeRunError(
-      r.rateLimit.isUsingOverage === true
+      rateLimit.isUsingOverage === true
         ? 'claude reports isUsingOverage=true; refusing a metered response'
         : 'claude omitted isUsingOverage=false; refusing a response without included-quota proof',
       429,
+      undefined,
+      { rateLimit },
     );
   }
   return null;
@@ -265,7 +276,16 @@ export interface RunInput {
   signal?: AbortSignal;
 }
 
-export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<RunResult> {
+/** Injectable only for deterministic lifecycle tests; production uses node:child_process.spawn. */
+export interface RunDeps {
+  spawn?: typeof spawn;
+}
+
+export async function runClaude(
+  cfg: BridgeConfig,
+  input: RunInput,
+  deps: RunDeps = {},
+): Promise<RunResult> {
   if (input.signal?.aborted) throw abortError(input.signal);
   const token = readToken(cfg); // throws AuthError; re-read every spawn
   mkdirSync(cfg.workspace.cwd, { recursive: true });
@@ -314,7 +334,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
   });
 
   return await new Promise<RunResult>((resolvePromise, rejectPromise) => {
-    const child = spawn(cfg.claude.path, args, {
+    const child = (deps.spawn ?? spawn)(cfg.claude.path, args, {
       cwd: cfg.workspace.cwd,
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -366,6 +386,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
     };
     const cleanup = () => {
       releaseHooks();
+      // Keep the stdin listener for the lifetime of the child stream. A write-
+      // side EPIPE can arrive after bounded teardown and promise settlement;
+      // removing the listener here would make that late event process-fatal.
+      // The child and its streams are collectible together.
       if (cleaned) return;
       cleaned = true;
       try {
@@ -380,9 +404,7 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       if (typeof child.pid === 'number') {
         // Do not skip this just because the leader has already closed: a
         // descendant can keep the detached process group resident.
-        teardownPromise = terminateProcessTree(child.pid).catch((e: Error) => {
-          log.warn('failed to terminate claude process group', { error: e.message });
-        });
+        teardownPromise = terminateProcessTree(child.pid);
       } else {
         try {
           child.kill('SIGKILL');
@@ -509,8 +531,9 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
     child.on('close', (code, signal) => {
       resolveChildClose();
 
-      const combined = `${stderrBuf}\n${stdoutBuf}`;
-      if (looksLikeAuthFailure(combined)) {
+      // Assistant stdout can contain arbitrary model text. Only stderr is a
+      // trusted natural-exit auth signal; residual stdout is not.
+      if (signal === null && code !== 0 && looksLikeAuthFailure(stderrBuf)) {
         naturalExitError = new AuthError(
           `claude rejected the subscription OAuth token (exit ${code}). ${firstLine(stderrBuf)}`,
           RENEW_HINT,
@@ -676,6 +699,10 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
               overageDisabledReason: info.overageDisabledReason,
             });
           }
+          // Validate each event immediately. Otherwise a later safe-looking
+          // event could overwrite unsafe billing evidence before finish().
+          const evidenceError = rateLimitEvidenceError(info);
+          if (evidenceError) fail(evidenceError);
           return;
         }
 
@@ -701,17 +728,6 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
           }
           if (typeof evt.result === 'string' && !result.text) result.text = evt.result;
 
-          if (cfg.systemPrompt.detectOverage) {
-            const hay = `${evt.result ?? ''} ${evt.api_error_status ?? ''} ${stderrBuf}`.toLowerCase();
-            for (const p of cfg.systemPrompt.overagePatterns) {
-              if (hay.includes(p.toLowerCase())) {
-                log.error('OVERAGE SIGNATURE DETECTED — request was likely billed outside the subscription', {
-                  pattern: p,
-                  systemPromptChars: input.systemPrompt?.length ?? 0,
-                });
-              }
-            }
-          }
           finish(result, true);
           return;
         }
@@ -721,9 +737,22 @@ export async function runClaude(cfg: BridgeConfig, input: RunInput): Promise<Run
       }
     }
 
+    const onStdinError = (error: Error) => {
+      fail(new BridgeRunError(`failed to write prompt to claude stdin: ${error.message}`, 502));
+    };
+    // Attach the listener before either write or end. EPIPE and every other
+    // stdin failure must become a bounded request failure, never an uncaught
+    // process-level error in the bridge.
+    child.stdin.on('error', onStdinError);
     if (!isSettled()) {
-      child.stdin.write(input.prompt);
-      child.stdin.end();
+      try {
+        child.stdin.write(input.prompt, (error) => {
+          if (error) onStdinError(error);
+        });
+        child.stdin.end();
+      } catch (error) {
+        onStdinError(error as Error);
+      }
     }
   });
 }

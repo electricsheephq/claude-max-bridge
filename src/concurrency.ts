@@ -9,11 +9,11 @@ export function normalizeMaxConcurrentRequests(value: unknown): number {
   if (
     typeof limit !== 'number' ||
     !Number.isInteger(limit) ||
-    limit < 1 ||
+    limit < 2 ||
     limit > MAX_CONCURRENT_REQUESTS
   ) {
     throw new Error(
-      `limits.maxConcurrentRequests must be an integer between 1 and ${MAX_CONCURRENT_REQUESTS}`,
+      `limits.maxConcurrentRequests must be an integer between 2 and ${MAX_CONCURRENT_REQUESTS}`,
     );
   }
   return limit;

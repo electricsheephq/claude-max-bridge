@@ -135,9 +135,6 @@
     // 200 OK, no 429. Hence a warning, not a cap. Measure it yourself.
     warnOverChars: 4500,
 
-    // Shout loudly if the response contains the overage signature.
-    detectOverage: true,
-    overagePatterns: ["monthly spend limit", "exceed your account's monthly"],
   },
 
   workspace: {
